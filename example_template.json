@@ -13,9 +13,11 @@
 						}
 					},
 					{
-						"componentName": "valueBig",
+						"componentName": "wattsValueBig",
 						"props": {
-							"valueId": "Power output",
+							"valueName": "Power Output",
+							"voltageId": "ESC Battery Voltage",
+							"currentId": "Current used",
 							"valType": 0
 						}
 					},

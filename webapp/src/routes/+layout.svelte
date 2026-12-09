@@ -37,7 +37,6 @@
         });
 
         mqttDataUnlisten = listen('mqtt-data', async (e: any) => {
-            console.log('Received MQTT data:', e.payload);
             const db = await getDb();
             const canFrames = convertMQTTToRawCANbusMessages(e.payload.payload);
             // parsing CANbus messages
