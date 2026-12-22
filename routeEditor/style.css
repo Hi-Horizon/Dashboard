@@ -1,0 +1,233 @@
+#map {
+  flex: 0 0 auto;
+  height: 600px; 
+  width: 800px;
+}
+
+#container {
+  display: flex;
+}
+
+#sidebar {
+  flex: 1;
+  padding: 10px;
+  border-left: 1px solid #ccc;
+}
+
+#toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  background: #f5f5f5;
+  border-bottom: 1px solid #ddd;
+  flex-wrap: wrap;
+}
+
+.toolbar-label {
+  font-weight: bold;
+  font-family: sans-serif;
+}
+
+#mode-buttons {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mode-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-family: sans-serif;
+  cursor: pointer;
+}
+
+.color-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  border: 1px solid #999;
+}
+
+.gpx-button {
+  display: inline-block;
+  padding: 6px 12px;
+  background: #2d6cdf;
+  color: white;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: sans-serif;
+}
+
+.gpx-button:hover {
+  background: #1f4fb3;
+}
+
+#add-type-btn {
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.seg-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: white;
+  font-size: 11px;
+  font-family: sans-serif;
+}
+
+.finish-marker img {
+    filter: hue-rotate(120deg);
+}
+/* ─── Map + checkpoint menu layout ─────────────────────────────────────── */
+#main-area {
+  display: flex;
+  align-items: stretch;
+}
+
+#map.picking,
+#map.picking .leaflet-interactive {
+  cursor: crosshair;
+}
+
+#checkpoint-panel {
+  flex: 0 0 270px;
+  height: 600px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-left: 1px solid #ddd;
+  background: #fafafa;
+  font-family: sans-serif;
+  font-size: 13px;
+}
+
+#checkpoint-panel h3 {
+  margin: 4px 0 8px;
+  font-size: 15px;
+}
+
+#checkpoint-panel h3:not(:first-child) {
+  margin-top: 18px;
+}
+
+#pick-banner {
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 4px;
+  background: #e3f0ff;
+  border: 1px solid #9cc4f5;
+}
+
+#pick-banner.error {
+  background: #fdecea;
+  border-color: #f5a59c;
+}
+
+.cp-empty {
+  color: #888;
+  margin-bottom: 8px;
+}
+
+.cp-card {
+  background: #fff;
+  border: 1px solid #ddd;
+  border-left: 4px solid gold;
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+.cp-card.selected {
+  border-left-color: darkorange;
+  box-shadow: 0 0 0 1px darkorange;
+}
+
+.cp-card.speed.selected {
+  box-shadow: 0 0 0 1px #555;
+}
+
+.speed-input {
+  width: 70px;
+  padding: 2px 4px;
+}
+
+#add-speedzone-btn {
+  margin-bottom: 12px;
+}
+
+.cp-card.sf {
+  border-left-color: purple;
+  cursor: default;
+}
+
+.cp-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.cp-warn {
+  font-size: 11px;
+  color: #b45f00;
+  background: #fff3e0;
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+.cp-delete {
+  margin-left: auto;
+  font-size: 12px;
+  color: #b00020;
+}
+
+.cp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 3px 0;
+}
+
+.pick-btn {
+  min-width: 104px;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.pick-btn.empty {
+  color: #666;
+  font-style: italic;
+}
+
+.pick-btn.active {
+  background: #2d6cdf;
+  color: #fff;
+  font-style: normal;
+}
+
+#add-checkpoint-btn,
+#add-speedzone-btn,
+#add-timing-btn {
+  width: 100%;
+  padding: 6px;
+  cursor: pointer;
+}
+
+.cp-card.timing {
+  border-left-color: #e67e22;
+  cursor: default;
+}
+
+.timing-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: bold;
+  padding: 2px 4px;
+}

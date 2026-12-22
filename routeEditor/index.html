@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <link rel="stylesheet" href="style.css">
+    <script src="convertGPX.js" defer></script>
+</head>
+<body>
+    <div id="toolbar">
+        <!-- File operations -->
+        <input type="file" id="gpxFile" accept=".gpx" style="display:none" onchange="convertGPX()" />
+        <label for="gpxFile" class="gpx-button">Load GPX</label>
+
+        <input type="file" id="jsonFile" accept=".json" style="display:none" onchange="loadJSON()" />
+        <label for="jsonFile" class="gpx-button" style="background:#2d9e4f;">Load JSON</label>
+
+        <button onclick="route.toggleLoop()">Toggle loop</button>
+
+        <!-- Race type -->
+        <span class="toolbar-label">Race type:</span>
+        <label class="mode-label">
+            <input type="radio" name="racetype" value="timetrial" checked onchange="updateRaceType()"> Time trial
+        </label>
+        <label class="mode-label">
+            <input type="radio" name="racetype" value="endurance" onchange="updateRaceType()"> Endurance
+        </label>
+        <span id="laps-input" style="display:inline-flex; align-items:center; gap:4px;">
+            <span style="font-family:sans-serif;">Laps:</span>
+            <input type="number" id="laps" value="1" min="1" style="width:50px;"
+                oninput="route.updateDistanceDisplay()">
+        </span>
+        <span id="duration-input" style="display:none; align-items:center; gap:4px;">
+            <span style="font-family:sans-serif;">Duration:</span>
+            <input type="number" id="duration-hours" value="0" min="0" style="width:50px;">
+            <span style="font-family:sans-serif;">h</span>
+            <input type="number" id="duration-minutes" value="0" min="0" max="59" style="width:50px;">
+            <span style="font-family:sans-serif;">min</span>
+            <button id="finish-after-time-btn" onclick="toggleFinishAfterTimeEnds()">Finish round after time ends</button>
+            <label id="tie-breaker-input" style="font-family:sans-serif;">Tie-breaker:
+                <select id="tie-breaker">
+                    <option value="lastLapTime">finish time of the last lap</option>
+                    <option value="lastLapDistance">distance into the unfinished lap</option>
+                </select>
+            </label>
+        </span>
+    </div>
+
+    <div id="main-area">
+        <div id="map"></div>
+
+        <!-- Checkpoint menu (right side) -->
+        <div id="checkpoint-panel">
+            <h3>Checkpoints</h3>
+            <div id="pick-banner" hidden></div>
+            <div id="checkpoint-list"></div>
+            <button id="add-checkpoint-btn" onclick="addCheckpoint()">+ Add checkpoint</button>
+
+            <h3>Speed zones</h3>
+            <div id="speedzone-list"></div>
+            <button id="add-speedzone-btn" onclick="addSpeedZone()">+ Add speed zone</button>
+
+            <h3>Start/finish zone</h3>
+            <div id="sf-zone-card"></div>
+
+            <h3>Timing markers</h3>
+            <div id="timing-list"></div>
+            <button id="add-timing-btn" onclick="addTimingMarker()">+ Add timing marker</button>
+        </div>
+    </div>
+
+    <script>
+        // ─── SPEED ZONES ──────────────────────────────────────────────────────────────
+        // A speed zone is { id, start, end, speedKmh }: from waypoint `start` to
+        // waypoint `end`, i.e. segments start … end-1. In the exported JSON every
+        // segment in a zone gets segmentToNext = '<speed>kmh' (e.g. '6kmh'), the
+        // others 'normal'. Where zones overlap, the lowest speed wins.
+        let nextSpeedZoneId = 1;
+        let selectedSpeedZoneId = null;
+        const DEFAULT_ZONE_KMH = 6;
+        const ZONE_COLORS = ['orange', 'red', 'purple', 'green', 'brown', 'magenta', 'teal', 'crimson'];
+
+        const speedTypeId = kmh => `${Number(kmh)}kmh`;
+        const parseSpeedType = id => {
+            const m = /^(\d+(?:\.\d+)?)kmh$/.exec(id || '');
+            return m ? parseFloat(m[1]) : null;
+        };
+        const escapeHtml = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+        // One colour per distinct speed, in order of first use
+        const speedColors = {};
+        function colorForSpeed(kmh) {
+            if (!(kmh in speedColors)) speedColors[kmh] = ZONE_COLORS[Object.keys(speedColors).length % ZONE_COLORS.length];
+            return speedColors[kmh];
+        }
+
+        // ─── ICONS ────────────────────────────────────────────────────────────────────
+        const normalIcon = L.icon({
+            iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
+            iconSize: [12, 20], iconAnchor: [6, 20],
+            shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+            shadowSize: [20, 20],
+        });
+        const finishIcon = L.icon({
+            iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
+            iconSize: [12, 20], iconAnchor: [6, 20],
+            shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+            shadowSize: [20, 20],
+        });
+        const checkpointIcon = L.icon({
+            iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png',
+            iconSize: [12, 20], iconAnchor: [6, 20],
+            shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+            shadowSize: [20, 20],
+        });
+
+        const timingIcon = L.icon({
+            iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-orange.png',
+            iconSize: [12, 20], iconAnchor: [6, 20],
+            shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+            shadowSize: [20, 20],
+        });
+
+        // ─── CHECKPOINT STATE ─────────────────────────────────────────────────────────
+        // A checkpoint is { id, waypointIndex, detectionZoneStart, detectionZoneEnd }.
+        // The checkpoint waypoint IS the end of its detection zone, so
+        // waypointIndex is always kept equal to detectionZoneEnd.
+        let nextCheckpointId = 1;
+        let selectedCheckpointId = null;
+        // What the next waypoint click on the map assigns, or null:
+        // { kind: 'cp' | 'sz', id, field: 'start' | 'end' }
+        // { kind: 'sf', field: 'start' }  or  { kind: 'tm', id, field: 'point' }
+        let pickTarget = null;
+        let panelMessage = null; // { text, error }
+
+        // A timing marker is { id, name, waypointIndex }: a point of the route where the
+        // viewer shows at what time and with what SoC the boat passes it.
+        let nextTimingId = 1;
+
+        function addTimingMarker() {
+            route.saveHistory();
+            const used = new Set(route.timingMarkers.map(t => t.name));
+            let n = 1;
+            while (used.has(`T${n}`)) n++;
+            const t = { id: nextTimingId++, name: `T${n}`, waypointIndex: null };
+            route.timingMarkers.push(t);
+            pickTarget = { kind: 'tm', id: t.id, field: 'point' };      // straight on to choosing its waypoint
+            panelMessage = null;
+            renderCheckpointPanel();
+        }
+
+        function deleteTimingMarker(id) {
+            route.saveHistory();
+            route.timingMarkers = route.timingMarkers.filter(t => t.id !== id);
+            if (pickTarget && pickTarget.kind === 'tm' && pickTarget.id === id) pickTarget = null;
+            panelMessage = null;
+            refreshAfterZoneChange();
+        }
+
+        function renameTimingMarker(id, name) {
+            const t = route.timingMarkers.find(t => t.id === id);
+            if (!t || !name.trim() || name.trim() === t.name) { renderCheckpointPanel(); return; }
+            route.saveHistory();
+            t.name = name.trim();
+            refreshAfterZoneChange();
+        }
+
+        // ─── RACE TYPE ────────────────────────────────────────────────────────────────
+        let finishAfterTimeEnds = false; // endurance-only: end the round as soon as the timer runs out
+
+        function updateRaceType() {
+            const type = document.querySelector('input[name="racetype"]:checked').value;
+            document.getElementById('laps-input').style.display = type === 'timetrial' ? 'inline-flex' : 'none';
+            document.getElementById('duration-input').style.display = type === 'endurance' ? 'inline-flex' : 'none';
+            route.updateDistanceDisplay();
+        }
+
+        // Toggle the "finish round after time ends" setting (endurance mode only).
+        // Reflects its on/off state in the button's appearance.
+        function toggleFinishAfterTimeEnds() {
+            finishAfterTimeEnds = !finishAfterTimeEnds;
+            updateFinishAfterTimeBtn();
+        }
+
+        function updateFinishAfterTimeBtn() {
+            const btn = document.getElementById('finish-after-time-btn');
+            btn.style.background = finishAfterTimeEnds ? '#2d9e4f' : '';
+            btn.style.color = finishAfterTimeEnds ? '#fff' : '';
+            btn.textContent = finishAfterTimeEnds
+                ? 'Finish round after time ends ✓'
+                : 'Finish round after time ends';
+            // The tie-breaker only matters when the lap in progress does not count
+            document.getElementById('tie-breaker-input').style.display = finishAfterTimeEnds ? 'none' : '';
+        }
+
+        // ─── LOAD JSON ────────────────────────────────────────────────────────────────
+        function loadJSON() {
+            const fileInput = document.getElementById('jsonFile');
+            if (!fileInput.files.length) return;
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const data = JSON.parse(e.target.result);
+                if (route.waypoints.length > 0) {
+                    if (!confirm('This will replace the current route. Continue?')) {
+                        fileInput.value = ''; return;
+                    }
+                }
+                // Clear current route
+                route.markers.forEach(m => route.map.removeLayer(m));
+                route.polylines.forEach(p => route.map.removeLayer(p));
+                route.markers = [];
+                route.waypoints = [];
+                route.polylines = [];
+                route.checkpoints = [];
+                route.speedZones = [];
+                route.timingMarkers = [];
+                route.sfZoneStart = null;
+                route.selectedMarker = null;
+                route.saveHistory();
+
+                // Restore speed zones: each run of consecutive segments with the
+                // same speed (segmentToNext '6kmh', …) becomes one zone.
+                const segSpeeds = data.waypoints
+                    .slice(0, -1)
+                    .map(wp => parseSpeedType(wp.segmentToNext));
+                for (let i = 0; i < segSpeeds.length; i++) {
+                    if (segSpeeds[i] === null) continue;
+                    let j = i;
+                    while (j + 1 < segSpeeds.length && segSpeeds[j + 1] === segSpeeds[i]) j++;
+                    route.speedZones.push({ id: nextSpeedZoneId++, start: i, end: j + 1, speedKmh: segSpeeds[i] });
+                    i = j;
+                }
+                selectedSpeedZoneId = null;
+
+                // Restore waypoints
+                data.waypoints.forEach(wp => {
+                    const lpWp = { id: route.nextId++, lat: wp.lat, lng: wp.lng };
+                    route.waypoints.push(lpWp);
+                    route.markers.push(route.makeMarker(L.latLng(wp.lat, wp.lng), lpWp));
+                });
+
+                // Restore checkpoints and start/finish zone
+                route.checkpoints = (data.checkpoints || []).map(normalizeCheckpoint);
+                // (the zone always ends at the start/finish, also when an older file says otherwise)
+                const sfStart = data.sfDetectionZone ? data.sfDetectionZone.start ?? null : null;
+                route.sfZoneStart = sfStart !== null && sfStart < data.waypoints.length - 1 ? sfStart : null;
+                route.timingMarkers = (data.timingMarkers || []).map((t, i) => ({
+                    id: nextTimingId++, name: t.name || `T${i + 1}`, waypointIndex: t.waypointIndex ?? null }));
+                pickTarget = null;
+                panelMessage = null;
+                selectedCheckpointId = null;
+
+                // Restore race settings
+                document.querySelector(`input[name="racetype"][value="${data.raceType}"]`).checked = true;
+                updateRaceType();
+                if (data.raceType === 'timetrial' && data.laps) document.getElementById('laps').value = data.laps;
+                if (data.raceType === 'endurance') {
+                    document.getElementById('duration-hours').value = data.durationHours || 0;
+                    document.getElementById('duration-minutes').value = data.durationMinutes || 0;
+                }
+                finishAfterTimeEnds = data.finishAfterTimeEnds || false;
+                document.getElementById('tie-breaker').value = data.tieBreaker === 'lastLapDistance' ? 'lastLapDistance' : 'lastLapTime';
+                updateFinishAfterTimeBtn();
+                route.isLoop = data.isLoop || false;
+                route.updatePolylines();
+                route.renderList();
+                route.updateDistanceDisplay();
+                map.fitBounds(route.waypoints.map(w => [w.lat, w.lng]));
+                fileInput.value = '';
+                renderCheckpointPanel();
+            };
+            reader.readAsText(fileInput.files[0]);
+        }
+
+        // ─── CHECKPOINT / SPEED ZONE MENU ─────────────────────────────────────────────
+
+        function addCheckpoint() {
+            route.saveHistory();
+            const cp = { id: nextCheckpointId++, waypointIndex: null, detectionZoneStart: null, detectionZoneEnd: null };
+            route.checkpoints.push(cp);
+            selectedCheckpointId = cp.id;
+            pickTarget = null;
+            panelMessage = null;
+            renderCheckpointPanel();
+        }
+
+        function deleteCheckpoint(id) {
+            route.saveHistory();
+            route.checkpoints = route.checkpoints.filter(cp => cp.id !== id);
+            if (pickTarget && pickTarget.kind === 'cp' && pickTarget.id === id) pickTarget = null;
+            if (selectedCheckpointId === id) selectedCheckpointId = null;
+            panelMessage = null;
+            refreshAfterZoneChange();
+        }
+
+        function addSpeedZone() {
+            route.saveHistory();
+            const z = { id: nextSpeedZoneId++, start: null, end: null, speedKmh: DEFAULT_ZONE_KMH };
+            route.speedZones.push(z);
+            selectedSpeedZoneId = z.id;
+            pickTarget = null;
+            panelMessage = null;
+            renderCheckpointPanel();
+        }
+
+        function deleteSpeedZone(id) {
+            route.saveHistory();
+            route.speedZones = route.speedZones.filter(z => z.id !== id);
+            if (pickTarget && pickTarget.kind === 'sz' && pickTarget.id === id) pickTarget = null;
+            if (selectedSpeedZoneId === id) selectedSpeedZoneId = null;
+            panelMessage = null;
+            refreshAfterZoneChange();
+        }
+
+        function setSpeedZoneSpeed(id, kmh) {
+            const z = route.speedZones.find(z => z.id === id);
+            if (!z || !(kmh > 0) || kmh === z.speedKmh) return;
+            route.saveHistory();
+            z.speedKmh = kmh;
+            refreshAfterZoneChange();
+        }
+
+        function selectSpeedZone(id) {
+            selectedSpeedZoneId = selectedSpeedZoneId === id ? null : id;
+            route.updatePolylines();
+            renderCheckpointPanel();
+        }
+
+        function clearSFZone() {
+            route.saveHistory();
+            route.sfZoneStart = null;
+            if (pickTarget && pickTarget.kind === 'sf') pickTarget = null;
+            panelMessage = null;
+            refreshAfterZoneChange();
+        }
+
+        // Arm a pick button: the next waypoint clicked on the map is assigned to it.
+        // Pressing the same button again cancels.
+        function startPick(target) {
+            const same = pickTarget && pickTarget.kind === target.kind &&
+                pickTarget.id === target.id && pickTarget.field === target.field;
+            pickTarget = same ? null : target;
+            if (target.kind === 'cp') selectedCheckpointId = target.id;
+            if (target.kind === 'sz') selectedSpeedZoneId = target.id;
+            panelMessage = null;
+            route.updatePolylines();
+            renderCheckpointPanel();
+        }
+
+        function cancelPick() {
+            if (!pickTarget) return;
+            pickTarget = null;
+            panelMessage = null;
+            renderCheckpointPanel();
+        }
+
+        function selectCheckpoint(id) {
+            selectedCheckpointId = selectedCheckpointId === id ? null : id;
+            route.updatePolylines();
+            renderCheckpointPanel();
+            const card = document.querySelector(`.cp-card[data-id="${id}"]`);
+            if (card) card.scrollIntoView({ block: 'nearest' });
+        }
+
+        function refreshAfterZoneChange() {
+            route.updatePolylines();
+            route.renderList();
+            renderCheckpointPanel();
+        }
+
+        // Called when a waypoint marker is clicked. Returns true when the click
+        // was used to pick a waypoint for a checkpoint / zone.
+        function onWaypointClicked(index) {
+            if (!pickTarget) return false;
+            const field = pickTarget.field;
+            const kind = pickTarget.kind;
+            if (kind === 'tm') {
+                const t = route.timingMarkers.find(t => t.id === pickTarget.id);
+                if (t) { route.saveHistory(); t.waypointIndex = index; }
+                pickTarget = null;
+                panelMessage = null;
+                refreshAfterZoneChange();
+                return true;
+            }
+            if (kind === 'sf') {
+                // Only the start is chosen: the zone ends at the start/finish (the last waypoint)
+                if (index >= route.sfZoneEnd) {
+                    panelMessage = { error: true, text: `The zone start must come before the start/finish (#${route.sfZoneEnd + 1}). Pick another waypoint.` };
+                    renderCheckpointPanel();
+                    return true;
+                }
+                route.saveHistory();
+                route.sfZoneStart = index;
+                pickTarget = null;
+                panelMessage = null;
+                refreshAfterZoneChange();
+                return true;
+            }
+            const zone = kind === 'cp' ? route.checkpoints.find(c => c.id === pickTarget.id)
+                       : kind === 'sz' ? route.speedZones.find(z => z.id === pickTarget.id)
+                       : null;
+            if (!zone) { cancelPick(); return true; }
+
+            const curStart = kind === 'cp' ? zone.detectionZoneStart : zone.start;
+            const curEnd   = kind === 'cp' ? zone.detectionZoneEnd   : zone.end;
+            const start = field === 'start' ? index : curStart;
+            const end   = field === 'end'   ? index : curEnd;
+            const endName = kind === 'cp' ? 'checkpoint' : 'zone end';
+
+            if (start !== null && end !== null && start >= end) {
+                panelMessage = {
+                    error: true,
+                    text: field === 'start'
+                        ? `Zone start must come before the ${endName} (#${end + 1}). Pick another waypoint.`
+                        : `The ${endName} must come after the zone start (#${start + 1}). Pick another waypoint.`
+                };
+                renderCheckpointPanel();
+                return true; // stay in pick mode
+            }
+
+            route.saveHistory();
+            if (kind === 'cp') {
+                zone.detectionZoneStart = start;
+                zone.detectionZoneEnd = end;
+                zone.waypointIndex = end; // the checkpoint is the last point of its zone
+            } else {
+                zone.start = start;
+                zone.end = end;
+            }
+            panelMessage = null;
+
+            // Convenience: after picking one side of an empty zone, go straight to the other side.
+            const other = field === 'start' ? 'end' : 'start';
+            const otherEmpty = other === 'start' ? start === null : end === null;
+            pickTarget = otherEmpty ? { ...pickTarget, field: other } : null;
+
+            refreshAfterZoneChange();
+            return true;
+        }
+
+        function makePickRow(label, value, target) {
+            const row = document.createElement('div');
+            row.className = 'cp-row';
+            const span = document.createElement('span');
+            span.textContent = label;
+            const btn = document.createElement('button');
+            const active = pickTarget && pickTarget.kind === target.kind &&
+                pickTarget.id === target.id && pickTarget.field === target.field;
+            btn.className = 'pick-btn' + (active ? ' active' : '') + (value === null ? ' empty' : '');
+            btn.textContent = active ? 'Click a waypoint…' : (value === null ? 'Select waypoint' : `Waypoint #${value + 1}`);
+            btn.title = active ? 'Click to cancel' : 'Click, then click a waypoint on the map';
+            btn.onclick = e => { e.stopPropagation(); startPick(target); };
+            row.appendChild(span);
+            row.appendChild(btn);
+            return row;
+        }
+
+        function renderCheckpointPanel() {
+            // Banner: pick instructions or validation message
+            const banner = document.getElementById('pick-banner');
+            if (panelMessage) {
+                banner.hidden = false;
+                banner.className = panelMessage.error ? 'error' : '';
+                banner.textContent = panelMessage.text;
+            } else if (pickTarget) {
+                const what = pickTarget.kind === 'sf' ? 'start of the start/finish zone'
+                    : pickTarget.kind === 'tm' ? 'timing marker'
+                    : pickTarget.kind === 'sz' ? `speed zone ${pickTarget.field}`
+                    : (pickTarget.field === 'start' ? 'detection zone start' : 'checkpoint (zone end)');
+                banner.hidden = false;
+                banner.className = '';
+                banner.textContent = `Click a waypoint on the map for the ${what}. Esc to cancel.`;
+            } else {
+                banner.hidden = true;
+            }
+
+            // Checkpoint cards
+            const list = document.getElementById('checkpoint-list');
+            list.innerHTML = '';
+            if (route.checkpoints.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'cp-empty';
+                empty.textContent = 'No checkpoints yet.';
+                list.appendChild(empty);
+            }
+            route.checkpoints.forEach((cp, i) => {
+                const card = document.createElement('div');
+                card.className = 'cp-card' + (cp.id === selectedCheckpointId ? ' selected' : '');
+                card.dataset.id = cp.id;
+                card.onclick = () => selectCheckpoint(cp.id);
+
+                const header = document.createElement('div');
+                header.className = 'cp-card-header';
+                const title = document.createElement('strong');
+                title.textContent = `Checkpoint ${i + 1}`;
+                header.appendChild(title);
+                if (cp.detectionZoneStart === null || cp.detectionZoneEnd === null) {
+                    const warn = document.createElement('span');
+                    warn.className = 'cp-warn';
+                    warn.textContent = 'incomplete';
+                    header.appendChild(warn);
+                }
+                const del = document.createElement('button');
+                del.className = 'cp-delete';
+                del.textContent = 'Delete';
+                del.onclick = e => { e.stopPropagation(); deleteCheckpoint(cp.id); };
+                header.appendChild(del);
+                card.appendChild(header);
+
+                card.appendChild(makePickRow('Zone start', cp.detectionZoneStart, { kind: 'cp', id: cp.id, field: 'start' }));
+                card.appendChild(makePickRow('Checkpoint (zone end)', cp.detectionZoneEnd, { kind: 'cp', id: cp.id, field: 'end' }));
+                list.appendChild(card);
+            });
+
+            // Speed zone cards
+            const szList = document.getElementById('speedzone-list');
+            szList.innerHTML = '';
+            if (route.speedZones.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'cp-empty';
+                empty.textContent = 'No speed zones yet.';
+                szList.appendChild(empty);
+            }
+            route.speedZones.forEach((z, i) => {
+                const card = document.createElement('div');
+                card.className = 'cp-card speed' + (z.id === selectedSpeedZoneId ? ' selected' : '');
+                card.style.borderLeftColor = colorForSpeed(z.speedKmh);
+                card.onclick = () => selectSpeedZone(z.id);
+
+                const header = document.createElement('div');
+                header.className = 'cp-card-header';
+                const title = document.createElement('strong');
+                title.textContent = `Speed zone ${i + 1}`;
+                header.appendChild(title);
+                if (z.start === null || z.end === null) {
+                    const warn = document.createElement('span');
+                    warn.className = 'cp-warn';
+                    warn.textContent = 'incomplete';
+                    header.appendChild(warn);
+                }
+                const del = document.createElement('button');
+                del.className = 'cp-delete';
+                del.textContent = 'Delete';
+                del.onclick = e => { e.stopPropagation(); deleteSpeedZone(z.id); };
+                header.appendChild(del);
+                card.appendChild(header);
+
+                const speedRow = document.createElement('div');
+                speedRow.className = 'cp-row';
+                const speedLabel = document.createElement('span');
+                speedLabel.textContent = 'Max speed (km/h)';
+                const speedInput = document.createElement('input');
+                speedInput.type = 'number';
+                speedInput.min = '0.5';
+                speedInput.step = '0.5';
+                speedInput.value = z.speedKmh;
+                speedInput.className = 'speed-input';
+                speedInput.onclick = e => e.stopPropagation();
+                speedInput.onchange = () => setSpeedZoneSpeed(z.id, parseFloat(speedInput.value));
+                speedRow.appendChild(speedLabel);
+                speedRow.appendChild(speedInput);
+                card.appendChild(speedRow);
+
+                card.appendChild(makePickRow('Zone start', z.start, { kind: 'sz', id: z.id, field: 'start' }));
+                card.appendChild(makePickRow('Zone end', z.end, { kind: 'sz', id: z.id, field: 'end' }));
+                szList.appendChild(card);
+            });
+
+            // Start/finish zone card
+            const sfStart = route.sfZoneStart, sfEnd = route.sfZoneEnd;
+            const sfCard = document.getElementById('sf-zone-card');
+            sfCard.innerHTML = '';
+            sfCard.className = 'cp-card sf';
+            const sfHeader = document.createElement('div');
+            sfHeader.className = 'cp-card-header';
+            const sfTitle = document.createElement('strong');
+            sfTitle.textContent = 'Detection zone';
+            sfHeader.appendChild(sfTitle);
+            if (sfStart !== null) {
+                const clr = document.createElement('button');
+                clr.className = 'cp-delete';
+                clr.textContent = 'Clear';
+                clr.onclick = clearSFZone;
+                sfHeader.appendChild(clr);
+            }
+            sfCard.appendChild(sfHeader);
+            sfCard.appendChild(makePickRow('Zone start', sfStart, { kind: 'sf', field: 'start' }));
+            const sfEndRow = document.createElement('div');
+            sfEndRow.className = 'cp-row';
+            sfEndRow.innerHTML = `<span>Zone end</span><span>Start/finish${sfEnd > 0 ? ` (#${route.isLoop ? 1 : sfEnd + 1})` : ''}</span>`;
+            sfEndRow.title = route.isLoop ? 'Always the start/finish: past the last waypoint, back at #1' : 'Always the last waypoint';
+            sfCard.appendChild(sfEndRow);
+
+            // Timing marker cards
+            const tmList = document.getElementById('timing-list');
+            tmList.innerHTML = '';
+            if (route.timingMarkers.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'cp-empty';
+                empty.textContent = 'No timing markers yet.';
+                tmList.appendChild(empty);
+            }
+            route.timingMarkers.forEach(t => {
+                const card = document.createElement('div');
+                card.className = 'cp-card timing';
+                const header = document.createElement('div');
+                header.className = 'cp-card-header';
+                const name = document.createElement('input');
+                name.type = 'text';
+                name.value = t.name;
+                name.className = 'timing-name';
+                name.title = 'Name, shown in the viewer';
+                name.onchange = () => renameTimingMarker(t.id, name.value);
+                header.appendChild(name);
+                if (t.waypointIndex === null) {
+                    const warn = document.createElement('span');
+                    warn.className = 'cp-warn';
+                    warn.textContent = 'incomplete';
+                    header.appendChild(warn);
+                }
+                const del = document.createElement('button');
+                del.className = 'cp-delete';
+                del.textContent = 'Delete';
+                del.onclick = () => deleteTimingMarker(t.id);
+                header.appendChild(del);
+                card.appendChild(header);
+                card.appendChild(makePickRow('Point', t.waypointIndex, { kind: 'tm', id: t.id, field: 'point' }));
+                tmList.appendChild(card);
+            });
+
+            document.getElementById('map').classList.toggle('picking', !!pickTarget);
+        }
+
+        // Rebuild checkpoint objects from JSON / old files: ensure an id and that
+        // the checkpoint waypoint is the end of its zone.
+        function normalizeCheckpoint(cp) {
+            const end = cp.waypointIndex ?? cp.detectionZoneEnd ?? null;
+            let start = cp.detectionZoneStart ?? null;
+            if (start !== null && end !== null && start >= end) start = null;
+            return { id: nextCheckpointId++, waypointIndex: end, detectionZoneStart: start, detectionZoneEnd: end };
+        }
+
+        // ─── MAP ──────────────────────────────────────────────────────────────────────
+        var map = L.map('map').setView([53.0, 5.8], 13);
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19, attribution: '&copy; OpenStreetMap'
+        }).addTo(map);
+
+        function pointToSegmentDistance(p, a, b) {
+            const ax = a.lng, ay = a.lat, bx = b.lng, by = b.lat, px = p.lng, py = p.lat;
+            const dx = bx - ax, dy = by - ay;
+            const lenSq = dx * dx + dy * dy;
+            if (lenSq === 0) return p.distanceTo(a);
+            let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+            t = Math.max(0, Math.min(1, t));
+            return p.distanceTo(L.latLng(ay + t * dy, ax + t * dx));
+        }
+
+        // ─── ROUTE MANAGER ────────────────────────────────────────────────────────────
+        class RouteManager {
+            constructor(map) {
+                this.map = map;
+                this.waypoints = [];
+                this.markers = [];
+                this.polylines = [];
+                this.checkpoints = [];
+                this.speedZones = [];
+                this.sfZoneStart = null;   // start/finish detection zone: from this waypoint to the start/finish
+                this.timingMarkers = [];
+                this.nextId = 1;
+                this.selectedMarker = null;
+                this.history = [];
+                this.isLoop = false;
+            }
+
+            // The start/finish zone always ends at the last waypoint (the start/finish)
+            get sfZoneEnd() { return this.waypoints.length - 1; }
+
+            saveHistory() {
+                this.history.push({
+                    waypoints: this.waypoints.map(w => ({ ...w })),
+                    checkpoints: this.checkpoints.map(cp => ({ ...cp })),
+                    speedZones: this.speedZones.map(z => ({ ...z })),
+                    timingMarkers: this.timingMarkers.map(t => ({ ...t })),
+                    sfZoneStart: this.sfZoneStart
+                });
+            }
+
+            // Max speed (km/h) on segment i (waypoint i → i+1), or null when unrestricted.
+            // Overlapping zones: the lowest speed wins. Incomplete zones are ignored.
+            speedLimitAt(i) {
+                let kmh = null;
+                this.speedZones.forEach(z => {
+                    if (z.start === null || z.end === null) return;
+                    if (i >= z.start && i < z.end && (kmh === null || z.speedKmh < kmh)) kmh = z.speedKmh;
+                });
+                return kmh;
+            }
+
+            // segmentToNext value for the JSON: '6kmh' etc., or 'normal'
+            segmentTypeAt(i) {
+                const kmh = this.speedLimitAt(i);
+                return kmh === null ? 'normal' : speedTypeId(kmh);
+            }
+
+            getIconForIndex(index) {
+                if (index === 0) return finishIcon; // waypoint 0 is start/finish — always green
+                if (index === this.waypoints.length - 1) return finishIcon;
+                if (this.checkpoints.find(cp => cp.detectionZoneEnd === index)) return checkpointIcon;
+                if (this.timingMarkers.some(t => t.waypointIndex === index)) return timingIcon;
+                return normalIcon;
+            }
+
+            makeMarker(latlng, wp) {
+                const marker = L.marker(latlng, { draggable: true, icon: normalIcon })
+                    .addTo(this.map)
+                    .on('drag', e => this.updateWaypoint(wp.id, e.target.getLatLng()))
+                    .on('click', () => {
+                        const index = this.waypoints.findIndex(w => w.id === wp.id);
+                        if (onWaypointClicked(index)) return; // used for checkpoint picking
+                        if (this.selectedMarker !== null) {
+                            const prevIndex = this.waypoints.findIndex(w => w.id === this.selectedMarker);
+                            if (prevIndex !== -1) this.markers[prevIndex].setOpacity(1);
+                        }
+                        this.selectedMarker = wp.id;
+                        marker.setOpacity(0.5);
+                    });
+                marker.bindTooltip(
+                    () => {
+                        const index = this.waypoints.findIndex(w => w.id === wp.id);
+                        const cpIdx = this.checkpoints.findIndex(cp => cp.detectionZoneEnd === index);
+                        const startIdx = this.checkpoints.findIndex(cp => cp.detectionZoneStart === index);
+                        const szStart = this.speedZones.findIndex(z => z.start === index);
+                        const szEnd = this.speedZones.findIndex(z => z.end === index);
+                        const isSF = index === 0;
+                        return `#${index + 1}${isSF ? ' S/F' : ''}` +
+                            (cpIdx !== -1 ? ` ✓ CP ${cpIdx + 1}` : '') +
+                            (startIdx !== -1 ? ` ▶ zone start CP ${startIdx + 1}` : '') +
+                            (szStart !== -1 ? ` ▶ ${this.speedZones[szStart].speedKmh} km/h zone start` : '') +
+                            (szEnd !== -1 ? ` ■ ${this.speedZones[szEnd].speedKmh} km/h zone end` : '') +
+                            this.timingMarkers.filter(t => t.waypointIndex === index).map(t => ` ⏱ ${escapeHtml(t.name)}`).join('');
+                    },
+                    { permanent: false, direction: 'top' }
+                );
+                return marker;
+            }
+
+            updateFinishMarker() {
+                this.markers.forEach((m, i) => m.setIcon(this.getIconForIndex(i)));
+            }
+
+            addWaypoint(latlng, silent = false) {
+                if (!silent) this.saveHistory();
+                const wp = { id: this.nextId++, lat: latlng.lat, lng: latlng.lng };
+                this.waypoints.push(wp);
+                this.markers.push(this.makeMarker(latlng, wp));
+                if (!silent) {
+                    this.updatePolylines();
+                    this.renderList();
+                    this.updateDistanceDisplay();
+                    renderCheckpointPanel();       // the start/finish zone ends at the new last waypoint
+                }
+            }
+
+            insertWaypoint(latlng, index) {
+                this.saveHistory();
+                const wp = { id: this.nextId++, lat: latlng.lat, lng: latlng.lng };
+                const marker = this.makeMarker(latlng, wp);
+                this.waypoints.splice(index, 0, wp);
+                this.markers.splice(index, 0, marker);
+                // Shift checkpoint / speed zone / start-finish zone indices. A waypoint
+                // inserted inside a speed zone stays inside it (its end moves up by one).
+                this.shiftZoneIndices(i => i >= index ? i + 1 : i);
+                this.updatePolylines();
+                this.renderList();
+                this.updateDistanceDisplay();
+                renderCheckpointPanel();
+            }
+
+            // Remap every zone index with fn (index -> new index, or null when its waypoint is gone).
+            shiftZoneIndices(fn) {
+                const map = v => v === null || v === undefined ? null : fn(v);
+                this.checkpoints = this.checkpoints.map(cp => {
+                    const start = map(cp.detectionZoneStart);
+                    const end = map(cp.detectionZoneEnd);
+                    return { ...cp, detectionZoneStart: start, detectionZoneEnd: end, waypointIndex: end };
+                });
+                this.speedZones = this.speedZones.map(z => ({ ...z, start: map(z.start), end: map(z.end) }));
+                this.timingMarkers = this.timingMarkers.map(t => ({ ...t, waypointIndex: map(t.waypointIndex) }));
+                this.sfZoneStart = map(this.sfZoneStart);
+                if (this.sfZoneStart !== null && this.sfZoneStart >= this.sfZoneEnd) this.sfZoneStart = null;
+            }
+
+            updateWaypoint(id, latlng) {
+                const wp = this.waypoints.find(w => w.id === id);
+                if (!wp) return;
+                wp.lat = latlng.lat;
+                wp.lng = latlng.lng;
+                this.updatePolylines(true);
+                this.updateDistanceDisplay();
+            }
+
+            updatePolylines(skipFinishMarker = false) {
+                this.polylines.forEach(p => this.map.removeLayer(p));
+                this.polylines = [];
+
+                // Draw each segment between waypoints
+                for (let i = 0; i < this.waypoints.length - 1; i++) {
+                    const a = this.waypoints[i];
+                    const b = this.waypoints[i + 1];
+                    const kmh = this.speedLimitAt(i);
+                    const color = kmh === null ? 'blue' : colorForSpeed(kmh);
+                    const pl = L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color, weight: 4 }).addTo(this.map);
+                    const segIndex = i;
+                    pl.on('click', e => {
+                        L.DomEvent.stopPropagation(e);
+                        if (pickTarget) return; // picking a waypoint: don't edit the route
+                        this.insertWaypoint(e.latlng, segIndex + 1);
+                    });
+                    this.polylines.push(pl);
+                }
+
+                // Selected speed zone: wide translucent band so you can see what it covers
+                const selZone = this.speedZones.find(z => z.id === selectedSpeedZoneId);
+                if (selZone && selZone.start !== null && selZone.end !== null) {
+                    for (let i = selZone.start; i < selZone.end && i < this.waypoints.length - 1; i++) {
+                        const a = this.waypoints[i], b = this.waypoints[i + 1];
+                        const band = L.polyline([[a.lat, a.lng], [b.lat, b.lng]], {
+                            color: colorForSpeed(selZone.speedKmh), weight: 14, opacity: 0.35
+                        }).addTo(this.map);
+                        band.on('click', e => L.DomEvent.stopPropagation(e));
+                        this.polylines.push(band);
+                    }
+                }
+
+                // Loop closing segment
+                if (this.isLoop && this.waypoints.length > 1) {
+                    const first = this.waypoints[0];
+                    const last = this.waypoints[this.waypoints.length - 1];
+                    const pl = L.polyline([[last.lat, last.lng], [first.lat, first.lng]], {
+                        color: 'blue', weight: 4, dashArray: '8, 6'
+                    }).addTo(this.map);
+                    this.polylines.push(pl);
+                }
+
+                // Draw checkpoint detection zone overlays (gold; the selected one orange).
+                // Click one to select that checkpoint in the menu.
+                this.checkpoints.forEach(cp => {
+                    if (cp.detectionZoneStart === null || cp.detectionZoneEnd === null) return;
+                    const selected = cp.id === selectedCheckpointId;
+                    for (let i = cp.detectionZoneStart; i < cp.detectionZoneEnd && i < this.waypoints.length - 1; i++) {
+                        const a = this.waypoints[i];
+                        const b = this.waypoints[i + 1];
+                        const zonePl = L.polyline([[a.lat, a.lng], [b.lat, b.lng]], {
+                            color: selected ? 'darkorange' : 'gold', weight: selected ? 10 : 8, opacity: selected ? 0.8 : 0.5
+                        }).addTo(this.map);
+                        zonePl.on('click', e => {
+                            L.DomEvent.stopPropagation(e);
+                            if (pickTarget) return;
+                            selectCheckpoint(cp.id);
+                        });
+                        this.polylines.push(zonePl);
+                    }
+                });
+
+                // Draw start/finish detection zone overlay (purple — distinct from checkpoint gold)
+                if (this.sfZoneStart !== null) {
+                    for (let i = this.sfZoneStart; i < this.sfZoneEnd; i++) {
+                        const a = this.waypoints[i];
+                        const b = this.waypoints[i + 1];
+                        const sfPl = L.polyline([[a.lat, a.lng], [b.lat, b.lng]], {
+                            color: 'purple', weight: 8, opacity: 0.5
+                        }).addTo(this.map);
+                        sfPl.on('click', e => L.DomEvent.stopPropagation(e));
+                        this.polylines.push(sfPl);
+                    }
+                    if (this.isLoop) {           // the last stretch, back to the start/finish
+                        const a = this.waypoints[this.sfZoneEnd], b = this.waypoints[0];
+                        this.polylines.push(L.polyline([[a.lat, a.lng], [b.lat, b.lng]],
+                            { color: 'purple', weight: 8, opacity: 0.5, interactive: false }).addTo(this.map));
+                    }
+                }
+
+                if (!skipFinishMarker) this.updateFinishMarker();
+            }
+
+            removeWaypoint(id) {
+                if (!this.waypoints.find(w => w.id === id)) return;
+                this.saveHistory();
+                const index = this.waypoints.findIndex(w => w.id === id);
+                if (index === -1) return;
+                this.waypoints.splice(index, 1);
+                this.map.removeLayer(this.markers[index]);
+                this.markers.splice(index, 1);
+                // Shift zone indices; a zone point on the removed waypoint becomes
+                // unset, so the checkpoint / speed zone shows as "incomplete" and can be re-picked.
+                this.shiftZoneIndices(i => i === index ? null : (i > index ? i - 1 : i));
+                this.updatePolylines();
+                this.renderList();
+                this.updateDistanceDisplay();
+                renderCheckpointPanel();
+            }
+
+            moveWaypoint(index, direction) {
+                this.saveHistory();
+                const newIndex = index + direction;
+                if (newIndex < 0 || newIndex >= this.waypoints.length) return;
+                [this.waypoints[index], this.waypoints[newIndex]] = [this.waypoints[newIndex], this.waypoints[index]];
+                [this.markers[index], this.markers[newIndex]] = [this.markers[newIndex], this.markers[index]];
+                this.updatePolylines();
+                this.renderList();
+            }
+
+            undo() {
+                if (this.history.length === 0) return;
+                this.markers.forEach(m => this.map.removeLayer(m));
+                this.polylines.forEach(p => this.map.removeLayer(p));
+                this.markers = [];
+                this.waypoints = [];
+                this.polylines = [];
+                this.selectedMarker = null;
+                const previous = this.history.pop();
+                this.checkpoints = previous.checkpoints.map(cp => ({ ...cp }));
+                this.speedZones = (previous.speedZones || []).map(z => ({ ...z }));
+                this.timingMarkers = previous.timingMarkers.map(t => ({ ...t }));
+                this.sfZoneStart = previous.sfZoneStart;
+                previous.waypoints.forEach(wp => {
+                    const lpWp = { id: this.nextId++, lat: wp.lat, lng: wp.lng };
+                    this.waypoints.push(lpWp);
+                    this.markers.push(this.makeMarker(L.latLng(wp.lat, wp.lng), lpWp));
+                });
+                pickTarget = null;
+                panelMessage = null;
+                this.updatePolylines();
+                this.renderList();
+                this.updateDistanceDisplay();
+                renderCheckpointPanel();
+            }
+
+            toggleLoop() {
+                this.saveHistory();
+                this.isLoop = !this.isLoop;
+                this.updatePolylines();
+                renderCheckpointPanel();
+                this.updateDistanceDisplay();
+            }
+
+            toCartesian(lat, lng, refLat, refLng) {
+                const R = 6371000;
+                const φ = lat * Math.PI / 180, λ = lng * Math.PI / 180;
+                const φ0 = refLat * Math.PI / 180, λ0 = refLng * Math.PI / 180;
+                return {
+                    x: R * (λ - λ0) * Math.cos(φ0),
+                    y: R * (φ - φ0)
+                };
+            }
+
+            // Single lap distance (sum of all segment distances)
+            calculateLapDistance() {
+                if (this.waypoints.length < 2) return 0;
+                const ref = this.waypoints[0];
+                let total = 0;
+                for (let i = 1; i < this.waypoints.length; i++) {
+                    const prev = this.toCartesian(this.waypoints[i-1].lat, this.waypoints[i-1].lng, ref.lat, ref.lng);
+                    const curr = this.toCartesian(this.waypoints[i].lat, this.waypoints[i].lng, ref.lat, ref.lng);
+                    const dx = curr.x - prev.x, dy = curr.y - prev.y;
+                    total += Math.sqrt(dx * dx + dy * dy);
+                }
+                if (this.isLoop && this.waypoints.length > 1) {
+                    const first = this.waypoints[0], last = this.waypoints[this.waypoints.length - 1];
+                    const a = this.toCartesian(last.lat, last.lng, ref.lat, ref.lng);
+                    const b = this.toCartesian(first.lat, first.lng, ref.lat, ref.lng);
+                    total += Math.sqrt((b.x - a.x) ** 2 + (b.y - a.y) ** 2);
+                }
+                return total;
+            }
+
+            updateDistanceDisplay() {
+                const lapDist = this.calculateLapDistance();
+                const raceType = document.querySelector('input[name="racetype"]:checked')?.value;
+                const laps = raceType === 'timetrial'
+                    ? parseInt(document.getElementById('laps').value) || 1
+                    : 1;
+                const total = lapDist * laps;
+                document.getElementById('total-distance').textContent =
+                    `Lap distance: ${lapDist.toFixed(2)} m — Total: ${total.toFixed(2)} m (×${laps} laps)`;
+            }
+
+            exportCSV() {
+                if (this.waypoints.length === 0) return;
+                const ref = this.waypoints[0];
+                let csv = "lat,lng,x_m,y_m,segment_to_next,max_velocity_kmh\n";
+                this.waypoints.forEach((wp, i) => {
+                    const cart = this.toCartesian(wp.lat, wp.lng, ref.lat, ref.lng);
+                    const last = i === this.waypoints.length - 1;
+                    const segType = last ? '' : this.segmentTypeAt(i);
+                    const kmh = last ? null : this.speedLimitAt(i);
+                    const velLabel = kmh === null ? '' : kmh;
+                    csv +=`${wp.lat},${wp.lng},${cart.x.toFixed(4)},${cart.y.toFixed(4)},${segType},${velLabel}\n`;
+                });
+                const blob = new Blob([csv], { type: 'text/csv' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url; a.download = "route.csv"; a.click();
+                URL.revokeObjectURL(url);
+            }
+
+            exportJSON() {
+                if (this.waypoints.length === 0) return;
+                const ref = this.waypoints[0];
+                const raceType = document.querySelector('input[name="racetype"]:checked').value;
+                const data = {
+                    raceType,
+                    laps: raceType === 'timetrial' ? parseInt(document.getElementById('laps').value) : null,
+                    durationHours: raceType === 'endurance' ? parseInt(document.getElementById('duration-hours').value) : null,
+                    durationMinutes: raceType === 'endurance' ? parseInt(document.getElementById('duration-minutes').value) : null,
+                    finishAfterTimeEnds: raceType === 'endurance' ? finishAfterTimeEnds : null,
+                    // endurance without finishing after the time: what decides between equal laps
+                    tieBreaker: raceType === 'endurance' && !finishAfterTimeEnds ? document.getElementById('tie-breaker').value : null,
+                    isLoop: this.isLoop,
+                    // Only complete checkpoints, in route order; waypointIndex === detectionZoneEnd
+                    checkpoints: this.checkpoints
+                        .filter(cp => cp.detectionZoneStart !== null && cp.detectionZoneEnd !== null)
+                        .sort((a, b) => a.detectionZoneEnd - b.detectionZoneEnd)
+                        .map(cp => ({
+                            waypointIndex: cp.detectionZoneEnd,
+                            detectionZoneStart: cp.detectionZoneStart,
+                            detectionZoneEnd: cp.detectionZoneEnd,
+                        })),
+                    // Ends at the last waypoint = the start/finish
+                    sfDetectionZone: this.sfZoneStart === null ? { start: null, end: null }
+                        : { start: this.sfZoneStart, end: this.sfZoneEnd },
+                    // Points where the viewer shows the passing time and SoC, in route order
+                    timingMarkers: this.timingMarkers
+                        .filter(t => t.waypointIndex !== null)
+                        .sort((a, b) => a.waypointIndex - b.waypointIndex)
+                        .map(t => ({ name: t.name, waypointIndex: t.waypointIndex })),
+                    waypoints: this.waypoints.map((wp, i) => {
+                        const cart = this.toCartesian(wp.lat, wp.lng, ref.lat, ref.lng);
+                        let segmentDistanceM = null;
+                        if (i < this.waypoints.length - 1) {
+                            const next = this.waypoints[i + 1];
+                            const a = this.toCartesian(wp.lat, wp.lng, ref.lat, ref.lng);
+                            const b = this.toCartesian(next.lat, next.lng, ref.lat, ref.lng);
+                            const dx = b.x - a.x, dy = b.y - a.y;
+                            segmentDistanceM = parseFloat(Math.sqrt(dx * dx + dy * dy).toFixed(4));
+                        }
+                        return {
+                            lat: wp.lat, lng: wp.lng,
+                            x_m: parseFloat(cart.x.toFixed(4)),
+                            y_m: parseFloat(cart.y.toFixed(4)),
+                            segmentToNext: i < this.waypoints.length - 1 ? this.segmentTypeAt(i) : null,
+                            segmentDistanceM
+                        };
+                    })
+                };
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url; a.download = 'route.json'; a.click();
+                URL.revokeObjectURL(url);
+            }
+
+            renderList() {
+                const list = document.getElementById('waypoint-list');
+                list.innerHTML = '';
+                this.waypoints.forEach((wp, index) => {
+                    const li = document.createElement('li');
+                    const cp = this.checkpoints.find(cp => cp.detectionZoneEnd === index);
+                    const isSF = index === 0;
+                    li.textContent = `#${index + 1}${isSF ? ' S/F' : ''}${cp ? ' ✓' : ''}${this.timingMarkers.filter(t => t.waypointIndex === index).map(t => ` ⏱ ${t.name}`).join('')} (${wp.lat.toFixed(4)}, ${wp.lng.toFixed(4)})`;
+                    if (cp || isSF) li.style.fontWeight = 'bold';
+
+                    const upBtn = document.createElement('button');
+                    upBtn.textContent = '↑';
+                    upBtn.onclick = () => this.moveWaypoint(index, -1);
+                    const downBtn = document.createElement('button');
+                    downBtn.textContent = '↓';
+                    downBtn.onclick = () => this.moveWaypoint(index, 1);
+                    const removeBtn = document.createElement('button');
+                    removeBtn.textContent = 'Remove';
+                    removeBtn.onclick = () => this.removeWaypoint(wp.id);
+
+                    li.appendChild(upBtn);
+                    li.appendChild(downBtn);
+                    li.appendChild(removeBtn);
+
+                    if (index < this.waypoints.length - 1) {
+                        const kmh = this.speedLimitAt(index);
+                        if (kmh !== null) {
+                            const badge = document.createElement('span');
+                            badge.className = 'seg-badge';
+                            badge.style.background = colorForSpeed(kmh);
+                            badge.textContent = `${kmh} km/h`;
+                            li.appendChild(badge);
+                        }
+                    }
+                    list.appendChild(li);
+                });
+            }
+        }
+
+        // ─── INIT ─────────────────────────────────────────────────────────────────────
+        const route = new RouteManager(map);
+        console.log('route gemaakt');
+
+        map.on('click', e => {
+            if (pickTarget) return; // picking a waypoint: ignore clicks on empty map
+            route.addWaypoint(e.latlng);
+        });
+
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') cancelPick();
+            if (e.key === 'Delete' && route.selectedMarker !== null) {
+                route.removeWaypoint(route.selectedMarker);
+                route.selectedMarker = null;
+            }
+            if (e.ctrlKey && e.key === 'z') {
+                e.preventDefault();
+                route.undo();
+            }
+        });
+
+        renderCheckpointPanel();
+    </script>
+
+    <div id="container">
+        <div id="sidebar">
+            <h3>Waypoints</h3>
+            <ul id="waypoint-list"></ul>
+            <div id="total-distance">Total Distance: 0 m</div>
+        </div>
+    </div>
+
+    <button onclick="route.exportCSV()">Export CSV</button>
+    <button onclick="route.exportJSON()">Export JSON</button>
+
+</body>
+</html>
