@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Route Viewer</title>
+    <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
+    <!-- Leaflet 1.9.4, kept locally so the viewer works offline -->
+    <script src="vendor/leaflet/leaflet.js"></script>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="strategy/strategy.css">
+
+    <!-- Strategy: race context, solver registry, simulator -->
+    <script src="strategy/raceContext.js"></script>
+    <script src="strategy/powerCurve.js"></script>
+    <script src="strategy/solverRegistry.js"></script>
+    <script src="strategy/simulator.js"></script>
+    <script src="strategy/solarForecast.js"></script>
+    <script src="strategy/energyPlanner.js"></script>
+    <!-- Solvers: add a script tag here for each solver file -->
+    <script src="strategy/solvers/exampleSolver.js"></script>
+    <script src="strategy/solvers/socPerKmSolver.js"></script>
+    <script src="strategy/solvers/powerModelSolver.js"></script>
+    <script src="strategy/solvers/motorSocSolver.js"></script>
+    <script src="strategy/solvers/powerScaleSolver.js"></script>
+    <!-- Strategy UI (load after the solvers) -->
+    <script src="strategy/strategyUI.js"></script>
+    <script src="strategy/raceInput.js"></script>
+    <style>
+        body { margin: 0; font-family: sans-serif; }
+        #viewer-toolbar {
+            display: flex; align-items: center; gap: 12px;
+            padding: 8px; background: #f5f5f5;
+            border-bottom: 1px solid #ddd; flex-wrap: wrap;
+        }
+        #layout { display: flex; flex-wrap: wrap; }
+        #map { height: 600px; width: 800px; }
+        #info-panel {
+            width: 280px; padding: 12px;
+            box-sizing: border-box;
+            border-left: 1px solid #ccc;
+            overflow-y: auto; max-height: 600px;
+        }
+        #info-panel h3 { margin-top: 0; }
+
+        /* Distance remaining shown in large red text */
+        #distance-remaining {
+            font-size: 1.1em; font-weight: bold;
+            margin: 6px 0; color: #c0392b;
+        }
+
+        /* Each checkpoint/SF row: dot + label + button on one line */
+        .cp-item {
+            display: flex; align-items: center;
+            gap: 6px; margin-bottom: 4px; font-size: 0.9em;
+        }
+        .cp-dot {
+            width: 12px; height: 12px; border-radius: 50%;
+            border: 2px solid #333; flex-shrink: 0;
+        }
+        .cp-dot.cleared { background: #27ae60; border-color: #27ae60; }
+        .cp-dot.active  { background: #f39c12; border-color: #f39c12; }
+        .cp-dot.locked  { background: #ccc; border-color: #999; }
+        .cp-label { flex: 1; }
+        .cp-btn {
+            padding: 2px 6px; font-size: 0.8em;
+            cursor: pointer; border: 1px solid #999;
+            border-radius: 3px; background: #f0f0f0;
+            white-space: nowrap;
+        }
+        .cp-btn:hover { background: #ddd; }
+
+        #legend { margin-top: 12px; }
+        .legend-item { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 0.9em; }
+        .legend-swatch { width: 30px; height: 5px; border-radius: 3px; }
+        .legend-circle { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
+
+        /* Route options: the routes loaded beforehand, one selected */
+        #route-options h3 { margin-bottom: 6px; }
+        .ro-item {
+            display: flex; align-items: flex-start; gap: 6px;
+            padding: 5px 6px; margin-bottom: 4px; font-size: 0.9em;
+            border: 1px solid #ddd; border-radius: 4px; cursor: pointer;
+        }
+        .ro-item.ro-selected { border-color: #2471a3; background: #eaf2f8; }
+        .ro-item input { margin-top: 3px; }
+        .ro-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        .ro-sub { color: #666; font-size: 0.85em; }
+        #route-options .ro-note { color: #666; font-size: 0.8em; margin: 2px 0 12px; }
+
+    </style>
+</head>
+<body>
+    <div id="viewer-toolbar">
+        <input type="file" id="routeFile" accept=".json" multiple style="display:none" onchange="loadRoute()" />
+        <label for="routeFile" class="gpx-button" title="Several files at once become route options to choose from">Load route(s) (.json)</label>
+        <span id="route-name" style="color:#555;"></span>
+        <span id="offline-status" class="st-small" style="margin-left:auto;"></span>
+        <button type="button" id="race-input-toggle" class="ri-toggle" onclick="Strategy.toggleRaceInput()">🏁 Race panel</button>
+    </div>
+
+    <div id="layout">
+        <div id="map"></div>
+        <div id="info-panel">
+            <div id="route-options"></div>
+            <h3>Route Info</h3>
+            <div id="race-info">No route loaded.</div>
+            <div id="distance-remaining"></div>
+            <div id="charge-check" style="margin:6px 0;"></div>
+            <div id="checkpoint-progress"></div>
+            <div id="legend"></div>
+        </div>
+        <div id="race-input"></div>
+    </div>
+
+    <div id="strategy-sim"></div>
+
+    <script>
+        // ─── MAP SETUP ────────────────────────────────────────────────────────────────
+        var map = L.map('map').setView([53.0, 5.8], 13);
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19, attribution: '&copy; OpenStreetMap',
+            crossOrigin: true          // so the offline cache (sw.js) can store the tiles
+        }).addTo(map);
+
+        // ─── OFFLINE ──────────────────────────────────────────────────────────────────
+        // sw.js keeps the app files and the map tiles you have looked at (localhost / https only)
+        function updateOfflineStatus() {
+            const el = document.getElementById('offline-status');
+            if (!el) return;
+            const net = navigator.onLine ? '' : '<b style="color:#c0392b">offline</b> · ';
+            if (!('serviceWorker' in navigator) || !window.caches) { el.innerHTML = net + 'offline cache not available here (needs localhost or https)'; return; }
+            caches.open('strategy-tiles-v1').then(c => c.keys()).then(k => {
+                el.innerHTML = net + `${k.length} map tiles saved for offline use`;
+                el.title = 'Look at the race area once while online, at the zoom levels you need: those tiles are then kept.';
+            }).catch(() => { el.textContent = ''; });
+        }
+        if ('serviceWorker' in navigator && window.isSecureContext) {
+            navigator.serviceWorker.register('sw.js').catch(err => console.warn('Offline cache not available:', err));
+        }
+        window.addEventListener('online', updateOfflineStatus);
+        window.addEventListener('offline', updateOfflineStatus);
+        setInterval(updateOfflineStatus, 15000);
+        setTimeout(updateOfflineStatus, 1500);
+
+        map.on('click', e => {
+            if (!routeData) return; // ignore clicks if no route loaded
+            // The race panel may use the click (arrival time mode) instead
+            if (Strategy.onMapClick && Strategy.onMapClick(e.latlng)) return;
+            placeBoatByHand(e.latlng.lat, e.latlng.lng);
+        });
+        // Right-click: arrival time at that point of the route
+        map.on('contextmenu', e => {
+            if (routeData && Strategy.showArrival) Strategy.showArrival(e.latlng);
+        });
+        // ─── STATE ────────────────────────────────────────────────────────────────────
+        let routeData = null;
+        let routeLayers = [];       // permanent route display layers
+        let remainingLayers = [];   // red remaining route lines, redrawn each update
+        let boatMarker = null;
+        let lastFix = null;         // last known boat position { lat, lng } (map click, GPS or estimate)
+        let lastFedM = 0;           // race distance (m) of the boat as shown on the map
+        let nextWpLine = null;      // dashed line from boat to next waypoint
+
+        // Checkpoint state: clearedUpTo is the index of the last cleared checkpoint.
+        // -1 means no checkpoints cleared yet.
+        let clearedUpTo = -1;
+
+        // Lap state
+        // currentLap starts at 1. When the boat crosses the SF detection zone
+        // and then crosses waypoint 0, it completes a lap and currentLap increases.
+        let currentLap = 1;
+
+        // sfDetectionZoneCleared: true when the boat has entered the SF detection zone
+        // this lap, allowing the next crossing of waypoint 0 to count as a lap completion.
+        let sfDetectionZoneCleared = false;
+
+        // Pre-calculated single lap distance in meters (set when route loads)
+        let lapDistance = 0;
+
+        // Laps the counter may go up to: the set number for a time trial, no limit
+        // for endurance (as many laps as possible)
+        function lapLimit() {
+            return routeData && routeData.raceType === 'timetrial' ? (routeData.laps || 1) : Infinity;
+        }
+
+        // Start/finish detection zone. A route without one uses its last segment,
+        // so laps are still counted.
+        function sfZone() {
+            const sf = routeData && routeData.sfDetectionZone;
+            if (sf && sf.start !== null && sf.start !== undefined && sf.end !== null && sf.end !== undefined) return sf;
+            const n = routeData ? routeData.waypoints.length : 0;
+            return n > 1 ? { start: n - 2, end: n - 1 } : { start: null, end: null };
+        }
+
+
+        // ─── ZONE / CHECKPOINT LOGIC ──────────────────────────────────────────────────
+
+        // Returns the highest segment index the boat is allowed to snap to.
+        // This prevents snapping to a later overlapping part of the route
+        // before the relevant checkpoint has been cleared.
+ // Returns the highest segment index the boat is allowed to snap to.
+function getMinAllowedSegment(boatLat, boatLng) {
+    if (!routeData) return 0;
+    const cps = routeData.checkpoints || [];
+    const wps = routeData.waypoints;
+    
+    let minSeg = 0;
+    if (clearedUpTo >= 0) {
+        // A checkpoint's waypointIndex is the END of its own detection zone.
+        // The search range resumes from the START of that zone, not from the
+        // checkpoint itself ("start of this zone -> next checkpoint").
+        minSeg = cps[clearedUpTo].detectionZoneStart;
+    }
+
+    // Als we de positie van de boot hebben, bepalen we EERST welk segment van de 
+    // GEHELE route nu het allerdichtst bij de boot ligt.
+    if (boatLat !== undefined && boatLng !== undefined && wps.length > 1) {
+        const boat = L.latLng(boatLat, boatLng);
+        let globalClosestSegIndex = -1;
+        let globalClosestDist = Infinity;
+
+        // Loop over ALLES (behalve de eventuele loop-sluiting)
+        for (let i = 0; i < wps.length - 1; i++) {
+            const a = L.latLng(wps[i].lat, wps[i].lng);
+            const b = L.latLng(wps[i + 1].lat, wps[i + 1].lng);
+            const d = pointToSegmentDistance(boat, a, b);
+            if (d < globalClosestDist) {
+                globalClosestDist = d;
+                globalClosestSegIndex = i;
+            }
+        }
+
+        // Bepaal wat de VOLGENDE zone is waar de boot naartoe moet
+        const nextCpIndex = clearedUpTo + 1;
+        
+        if (nextCpIndex < cps.length) {
+            // Check de zone van het volgende checkpoint
+            const nextCp = cps[nextCpIndex];
+            // Als het ALLERDICHTSTBIJZIJNDE segment in deze zone ligt,
+            // activeren we direct de nieuwe ondergrens!
+            if (globalClosestSegIndex >= nextCp.detectionZoneStart && globalClosestSegIndex < nextCp.detectionZoneEnd) {
+                minSeg = nextCp.detectionZoneStart;
+            }
+        } else {
+            // Check de Start/Finish zone (indien alle checkpoints al gedaan zijn)
+            const sf = sfZone();
+            if (sf && sf.start !== null && sf.end !== null && !sfDetectionZoneCleared) {
+                if (globalClosestSegIndex >= sf.start && globalClosestSegIndex < sf.end) {
+                    minSeg = sf.start;
+                }
+            }
+        }
+    }
+    
+    return minSeg;
+}
+
+function getMaxAllowedSegment() {
+    if (!routeData) return 0;
+    const cps = routeData.checkpoints || [];
+    const nextCpIndex = clearedUpTo + 1;
+
+    if (nextCpIndex >= cps.length) {
+        const sf = sfZone();
+        if (sf.end !== null) return sf.end;
+        return routeData.waypoints.length - 2;
+    }
+
+    // The next checkpoint is the end of its zone; don't snap past it.
+    return cps[nextCpIndex].detectionZoneEnd;
+}
+
+        // Checks whether the boat has entered any detection zone this update.
+        // Regular checkpoints: boat must be closest to a segment inside the zone.
+        // SF detection zone: same logic, but sets sfDetectionZoneCleared instead.
+        function checkDetectionZones(boatLat, boatLng) {
+            const wps = routeData.waypoints;
+            const boat = L.latLng(boatLat, boatLng);
+            const maxSeg = getMaxAllowedSegment();
+
+            // Find the closest segment within the allowed zone
+            let closestSegIndex = -1;
+            let closestDist = Infinity;
+            // Find the closest segment within the allowed zone
+const minSeg = getMinAllowedSegment(boatLat, boatLng); // <-- Zorg dat dit er staat
+for (let i = minSeg; i <= maxSeg && i < wps.length - 1; i++) {
+                const a = L.latLng(wps[i].lat, wps[i].lng);
+                const b = L.latLng(wps[i + 1].lat, wps[i + 1].lng);
+                const d = pointToSegmentDistance(boat, a, b);
+                if (d < closestDist) { closestDist = d; closestSegIndex = i; }
+            }
+
+            // Check regular checkpoints (only the next uncleared one)
+            const cps = routeData.checkpoints || [];
+            const nextCpIndex = clearedUpTo + 1;
+            if (nextCpIndex < cps.length) {
+                const cp = cps[nextCpIndex];
+                if (closestSegIndex >= cp.detectionZoneStart && closestSegIndex < cp.detectionZoneEnd) {
+                    clearedUpTo = nextCpIndex;
+                    renderCheckpointUI();
+                }
+            } else {
+                // All regular checkpoints cleared — check SF detection zone
+                // (time trial with laps, and endurance)
+                const sf = sfZone();
+                if (sf && sf.start !== null && sf.end !== null && !sfDetectionZoneCleared) {
+                    if (closestSegIndex >= sf.start && closestSegIndex < sf.end) {
+                        sfDetectionZoneCleared = true;
+                        renderCheckpointUI();
+                    }
+                }
+            }
+        }
+
+        // With checkpoints, the boat may only be placed between the last checkpoint and
+        // the finish until the lap is complete. So look here whether it is already sailing
+        // the first part of the route again: clearly closer to it than to the last part.
+        // (Where both parts run side by side this cannot be seen: use the lap buttons.)
+        function startedNextLap(boatLat, boatLng) {
+            const wps = routeData.waypoints, cps = routeData.checkpoints || [];
+            if (!sfDetectionZoneCleared || !cps.length) return false;
+            const boat = L.latLng(boatLat, boatLng);
+            const closest = (from, to) => {
+                let best = Infinity;
+                for (let i = from; i < to && i < wps.length - 1; i++)
+                    best = Math.min(best, pointToSegmentDistance(boat, L.latLng(wps[i].lat, wps[i].lng), L.latLng(wps[i + 1].lat, wps[i + 1].lng)));
+                return best;
+            };
+            return closest(0, cps[0].detectionZoneEnd) < closest(cps[cps.length - 1].detectionZoneStart, wps.length - 1) - 10;
+        }
+
+        // Checks if the boat has crossed the start/finish line (waypoint 0)
+        // to complete a lap. Only counts if sfDetectionZoneCleared is true.
+        // Called after updating boat position.
+        function checkLapCompletion(segmentIndex) {
+            if (!routeData) return;
+            if (currentLap >= lapLimit()) return; // time trial: already on the last lap
+
+            // The boat is near waypoint 0 if it's on segment 0 close to the start,
+            // or on the loop closing segment (last segment when isLoop is true).
+            // We detect this by checking if segmentIndex === 0 and sfDetectionZoneCleared.
+            if (sfDetectionZoneCleared && segmentIndex === 0) {
+                // Boat has crossed SF after clearing the detection zone — complete a lap
+                currentLap++;
+                sfDetectionZoneCleared = false; // reset for next lap
+                // Also reset regular checkpoints for the new lap
+                clearedUpTo = -1;
+                renderCheckpointUI();
+            }
+        }
+
+
+        // ─── GEOMETRY ─────────────────────────────────────────────────────────────────
+
+        // Shortest distance from point P to line segment A→B (all Leaflet LatLng objects).
+        function pointToSegmentDistance(p, a, b) {
+            const ax = a.lng, ay = a.lat, bx = b.lng, by = b.lat, px = p.lng, py = p.lat;
+            const dx = bx - ax, dy = by - ay;
+            const lenSq = dx * dx + dy * dy;
+            if (lenSq === 0) return p.distanceTo(a);
+            let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+            t = Math.max(0, Math.min(1, t));
+            return p.distanceTo(L.latLng(ay + t * dy, ax + t * dx));
+        }
+
+        // Compass bearing in degrees from point 1 to point 2 (for rotating the boat icon).
+        function getBearing(lat1, lng1, lat2, lng2) {
+            const φ1 = lat1 * Math.PI / 180, φ2 = lat2 * Math.PI / 180;
+            const Δλ = (lng2 - lng1) * Math.PI / 180;
+            const y = Math.sin(Δλ) * Math.cos(φ2);
+            const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+            return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+        }
+
+
+        // ─── BOAT ICON ────────────────────────────────────────────────────────────────
+
+        // Creates a rotated ⛵ emoji as a Leaflet marker icon.
+        function makeBoatIcon(bearing) {
+            return L.divIcon({
+                className: '',
+                html: `<div style="transform:rotate(${bearing}deg);font-size:22px;line-height:1;text-align:center;">⛵</div>`,
+                iconSize: [28, 28],
+                iconAnchor: [14, 14]
+            });
+        }
+
+
+        // ─── ROUTE SNAPPING ───────────────────────────────────────────────────────────
+
+        // Finds where on the route the boat is and calculates distance remaining.
+        // Returns: segmentIndex, projected position, and total remaining distance.
+        function findBoatOnRoute(boatLat, boatLng) {
+            const wps = routeData.waypoints;
+            const boat = L.latLng(boatLat, boatLng);
+            const maxSeg = getMaxAllowedSegment();
+
+            // Find closest segment within allowed zone
+let bestSegIndex = 0, bestDist = Infinity, bestT = 0;
+const minSeg = getMinAllowedSegment(boatLat, boatLng); // <-- Zorg dat dit er staat
+for (let i = minSeg; i <= maxSeg && i < wps.length - 1; i++) {
+                const ax = wps[i].lng, ay = wps[i].lat;
+                const bx = wps[i+1].lng, by = wps[i+1].lat;
+                const px = boat.lng, py = boat.lat;
+                const dx = bx - ax, dy = by - ay;
+                const lenSq = dx * dx + dy * dy;
+                let t = lenSq === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / lenSq;
+                t = Math.max(0, Math.min(1, t));
+                const d = boat.distanceTo(L.latLng(ay + t * dy, ax + t * dx));
+                if (d < bestDist) { bestDist = d; bestSegIndex = i; bestT = t; }
+            }
+
+            // Project boat onto the closest segment
+            const segA = wps[bestSegIndex], segB = wps[bestSegIndex + 1];
+            const projLat = segA.lat + bestT * (segB.lat - segA.lat);
+            const projLng = segA.lng + bestT * (segB.lng - segA.lng);
+
+            // Distance remaining in the CURRENT lap:
+            // From projected point to end of current segment
+            const projToNext = L.latLng(projLat, projLng).distanceTo(L.latLng(segB.lat, segB.lng));
+            // Plus all remaining full segments to the finish
+            let remainingThisLap = projToNext;
+            for (let i = bestSegIndex + 1; i < wps.length - 1; i++) {
+                remainingThisLap += wps[i].segmentDistanceM || 0;
+            }
+            // Plus loop closing segment if applicable
+            if (routeData.isLoop && wps.length > 1) {
+                remainingThisLap += L.latLng(wps[wps.length-1].lat, wps[wps.length-1].lng)
+                    .distanceTo(L.latLng(wps[0].lat, wps[0].lng));
+            }
+
+            // Total remaining = remaining this lap + full laps still to go after this one
+            // (endurance has no end distance: only the rest of this lap)
+            const lapsRemaining = routeData.raceType === 'timetrial' ? lapLimit() - currentLap : 0;
+            const totalRemaining = remainingThisLap + lapsRemaining * lapDistance;
+
+            return { segmentIndex: bestSegIndex, projLat, projLng, totalRemaining, remainingThisLap };
+        }
+
+
+        // ─── DRAWING ──────────────────────────────────────────────────────────────────
+
+        // Redraws the red remaining route and the dashed line to the next waypoint.
+        function drawRemainingRoute(boatLat, boatLng, segmentIndex, projLat, projLng) {
+            remainingLayers.forEach(l => map.removeLayer(l));
+            remainingLayers = [];
+            if (nextWpLine) { map.removeLayer(nextWpLine); nextWpLine = null; }
+
+            const wps = routeData.waypoints;
+
+            // Red line: projected point → end of current segment
+            remainingLayers.push(L.polyline(
+                [[projLat, projLng], [wps[segmentIndex + 1].lat, wps[segmentIndex + 1].lng]],
+                { color: 'red', weight: 4 }
+            ).addTo(map));
+
+            // Red lines: remaining full segments
+            for (let i = segmentIndex + 1; i < wps.length - 1; i++) {
+                remainingLayers.push(L.polyline(
+                    [[wps[i].lat, wps[i].lng], [wps[i+1].lat, wps[i+1].lng]],
+                    { color: 'red', weight: 4 }
+                ).addTo(map));
+            }
+
+            // Loop closing segment
+            if (routeData.isLoop) {
+                remainingLayers.push(L.polyline(
+                    [[wps[wps.length-1].lat, wps[wps.length-1].lng], [wps[0].lat, wps[0].lng]],
+                    { color: 'red', weight: 4, dashArray: '8,6' }
+                ).addTo(map));
+            }
+
+            // Dashed orange line from boat to next waypoint
+            const nextWpIndex = segmentIndex + 1;
+            if (nextWpIndex < wps.length) {
+                nextWpLine = L.polyline(
+                    [[boatLat, boatLng], [wps[nextWpIndex].lat, wps[nextWpIndex].lng]],
+                    { color: '#e67e22', weight: 2, dashArray: '6,5', opacity: 0.9 }
+                ).addTo(map);
+            }
+        }
+
+
+        const kmText = m => (m / 1000).toFixed(2) + ' km';
+
+        // Distance to go in km and as a percentage: of the whole race (time trial)
+        // or of one lap (endurance, which has no end distance)
+        function showRemaining(m) {
+            const timetrial = routeData.raceType === 'timetrial';
+            const whole = timetrial ? lapDistance * (routeData.laps || 1) : lapDistance;
+            const pct = whole > 0 ? Math.min(100, Math.max(0, 100 * m / whole)) : 0;
+            document.getElementById('distance-remaining').textContent =
+                `${timetrial ? 'Distance remaining' : 'To the end of this lap'}: ${kmText(m)} (${pct.toFixed(1)} %)`;
+        }
+
+
+        // ─── PUBLIC API ───────────────────────────────────────────────────────────────
+        // Call this from your telemetry system with the latest position:
+        //   updateBoatPosition(lat, lng)
+        function updateBoatPosition(lat, lng) {
+            if (!routeData) { console.warn('No route loaded.'); return; }
+
+            // 1. Check if a detection zone is entered
+            checkDetectionZones(lat, lng);
+
+            // 2. Find where the boat is on the route
+            const result = findBoatOnRoute(lat, lng);
+
+            // 3. Check if a lap has been completed (then the place counts in the new lap)
+            const lapBefore = currentLap;
+            checkLapCompletion(startedNextLap(lat, lng) ? 0 : result.segmentIndex);
+            lastFix = { lat, lng };
+            feedPosition(lat, lng, currentLap === lapBefore ? result : findBoatOnRoute(lat, lng));
+        }
+
+        // Shows the boat at this place of the route and gives it to the strategy
+        function feedPosition(lat, lng, result) {
+            showBoat(lat, lng, result);
+            lastFedM = (currentLap - 1) * lapDistance + (lapDistance - result.remainingThisLap);
+            Strategy.onBoatProgress({
+                totalRemainingM: result.totalRemaining,
+                remainingThisLapM: result.remainingThisLap,
+                lap: currentLap,
+            });
+        }
+
+        function showBoat(lat, lng, result) {
+            // Bearing toward next waypoint for icon rotation
+            const wps = routeData.waypoints;
+            const nextWp = wps[result.segmentIndex + 1] || wps[result.segmentIndex];
+            const bearing = getBearing(lat, lng, nextWp.lat, nextWp.lng);
+
+            // Place or move boat marker
+            if (!boatMarker) {
+                boatMarker = L.marker([lat, lng], { icon: makeBoatIcon(bearing), zIndexOffset: 1000 }).addTo(map);
+                boatMarker.bindTooltip('Boat', { permanent: true, direction: 'top' });
+            } else {
+                boatMarker.setLatLng([lat, lng]);
+                boatMarker.setIcon(makeBoatIcon(bearing));
+            }
+
+            // Remaining route in red, distance to go
+            drawRemainingRoute(lat, lng, result.segmentIndex, result.projLat, result.projLng);
+            showRemaining(routeData.raceType === 'timetrial' ? result.totalRemaining : result.remainingThisLap);
+        }
+
+        // The segment this point belongs to, anywhere on the route. Where the route comes
+        // close to itself, the part allowed by the checkpoints is kept, unless another
+        // part is clearly closer.
+        function segmentAt(lat, lng) {
+            const wps = routeData.waypoints, boat = L.latLng(lat, lng);
+            const dist = i => pointToSegmentDistance(boat, L.latLng(wps[i].lat, wps[i].lng), L.latLng(wps[i + 1].lat, wps[i + 1].lng));
+            const allowed = findBoatOnRoute(lat, lng).segmentIndex;
+            let best = allowed;
+            for (let i = 0; i < wps.length - 1; i++) if (dist(i) < dist(best)) best = i;
+            return dist(allowed) <= dist(best) + 15 ? allowed : best;
+        }
+
+        // Map click: the boat may be placed anywhere, also past checkpoints that were not
+        // cleared yet (GPS positions have to pass them in order)
+        function placeBoatByHand(lat, lng) {
+            if (!startedNextLap(lat, lng)) {
+                const seg = segmentAt(lat, lng);
+                if (seg !== findBoatOnRoute(lat, lng).segmentIndex) { setCheckpointsFor(seg); renderCheckpointUI(); }
+            }
+            updateBoatPosition(lat, lng);
+        }
+
+        // After a lap or checkpoint was set by hand: the same place, counted again
+        function refreshPosition() {
+            const p = lastFix || routeData.waypoints[0];
+            lastFix = { lat: p.lat, lng: p.lng };
+            feedPosition(p.lat, p.lng, findBoatOnRoute(p.lat, p.lng));
+        }
+
+        // Checkpoint state that belongs to a boat on this segment of the lap
+        function setCheckpointsFor(segIndex) {
+            const cps = routeData.checkpoints || [], sf = sfZone();
+            clearedUpTo = -1;
+            while (clearedUpTo + 1 < cps.length && cps[clearedUpTo + 1].detectionZoneStart <= segIndex) clearedUpTo++;
+            sfDetectionZoneCleared = clearedUpTo >= cps.length - 1 && sf.start !== null && segIndex >= sf.start;
+        }
+
+        // The race panel moves the boat on between manual entries: follow it, so the
+        // map, the lap and the checkpoints stay at the place the solvers use.
+        function followEstimate(m) {
+            const ctx = Strategy.getContext();
+            if (!routeData || !ctx || !(lapDistance > 0) || Math.abs(m - lastFedM) < 1) return;
+            lastFedM = m;
+            const lap = Math.min(lapLimit(), Math.floor(m / lapDistance + 1e-9) + 1);
+            const inLap = Math.min(lapDistance, m - (lap - 1) * lapDistance);
+            // (exactly at the end of the lap: positionAtDistance would give the start)
+            const p = ctx.positionAtDistance(Math.min(inLap, lapDistance - 0.01));
+            if (!p) return;
+            const last = routeData.waypoints.length - 2;
+            let seg = 0, d = routeData.waypoints[0].segmentDistanceM || 0;
+            while (seg < last && inLap > d) d += routeData.waypoints[++seg].segmentDistanceM || 0;
+            const before = [currentLap, clearedUpTo, sfDetectionZoneCleared].join();
+            currentLap = lap;
+            setCheckpointsFor(seg);
+            lastFix = p;
+            const remainingThisLap = lapDistance - inLap;
+            showBoat(p.lat, p.lng, { segmentIndex: seg, projLat: p.lat, projLng: p.lng, remainingThisLap,
+                totalRemaining: remainingThisLap + (routeData.raceType === 'timetrial' ? lapLimit() - lap : 0) * lapDistance });
+            if (before !== [currentLap, clearedUpTo, sfDetectionZoneCleared].join()) renderCheckpointUI();
+        }
+        Strategy.onLive(state => followEstimate(state.distanceCoveredM));
+
+        // "New race" in the race panel: back to the start of lap 1
+        Strategy.onNewRace = () => {
+            if (!routeData) return;
+            currentLap = 1; clearedUpTo = -1; sfDetectionZoneCleared = false;
+            lastFix = null;
+            renderCheckpointUI();
+            refreshPosition();
+        };
+
+
+        // ─── CHECKPOINT UI ────────────────────────────────────────────────────────────
+
+        // Rebuilds the checkpoint + SF status list in the sidebar.
+        function renderCheckpointUI() {
+            const cps = routeData.checkpoints || [];
+            const totalLaps = lapLimit();
+            let html = '<strong>Progress:</strong><br>';
+
+            // Regular checkpoints
+            cps.forEach((cp, i) => {
+                const isCleared = i <= clearedUpTo;
+                const isNext = i === clearedUpTo + 1;
+                const cls = isCleared ? 'cleared' : (isNext ? 'active' : 'locked');
+                const label = `CP ${i+1} (zone wp #${cp.detectionZoneStart + 1} → #${cp.waypointIndex + 1})`;
+                let btnHtml = '';
+                if (isCleared) {
+                    btnHtml = `<button class="cp-btn" onclick="manualSetCheckpoint(${i - 1})">Undo</button>`;
+                } else if (isNext) {
+                    btnHtml = `<button class="cp-btn" onclick="manualSetCheckpoint(${i})">Clear</button>`;
+                }
+                html += `<div class="cp-item">
+                    <div class="cp-dot ${cls}"></div>
+                    <span class="cp-label">${label}</span>${btnHtml}
+                </div>`;
+            });
+
+            // SF detection zone status and lap counter (more than one lap: time trial
+            // with laps, or endurance)
+            if (totalLaps > 1) {
+                const allCpsCleared = clearedUpTo >= cps.length - 1;
+                const sfCls = sfDetectionZoneCleared ? 'cleared' : (allCpsCleared ? 'active' : 'locked');
+                const sfLabel = sfDetectionZoneCleared
+                    ? 'S/F zone passed — ready to cross line'
+                    : (allCpsCleared ? 'S/F zone — not yet passed' : 'S/F zone — locked');
+                const sfBtnHtml = allCpsCleared
+                    ? `<button class="cp-btn" onclick="manualClearSF()">${sfDetectionZoneCleared ? 'Undo' : 'Clear'}</button>`
+                    : '';
+                html += `<div class="cp-item">
+                    <div class="cp-dot ${sfCls}"></div>
+                    <span class="cp-label">${sfLabel}</span>${sfBtnHtml}
+                </div>`;
+
+                // Lap counter with manual override
+                html += `<div class="cp-item" style="margin-top:6px;">
+                    <strong>Lap: ${currentLap}${isFinite(totalLaps) ? ` / ${totalLaps}` : ''}</strong>
+                    &nbsp;
+                    <button class="cp-btn" onclick="manualSetLap(${currentLap - 1})">-</button>
+                    <button class="cp-btn" onclick="manualSetLap(${currentLap + 1})">+</button>
+                </div>`;
+            }
+
+            document.getElementById('checkpoint-progress').innerHTML = html;
+        }
+
+        function manualSetCheckpoint(index) {
+            clearedUpTo = index;
+            renderCheckpointUI();
+            refreshPosition();
+        }
+
+        function manualClearSF() {
+            sfDetectionZoneCleared = !sfDetectionZoneCleared;
+            renderCheckpointUI();
+        }
+
+        function manualSetLap(lap) {
+            const next = Math.max(1, Math.min(lapLimit(), lap));
+            if (next === currentLap) return;
+            // Only the lap changes, the boat stays where it is on the map. Its checkpoints
+            // follow from that place.
+            setCheckpointsFor(lastFix ? segmentAt(lastFix.lat, lastFix.lng) : 0);
+            currentLap = next;
+            renderCheckpointUI();
+            refreshPosition();
+        }
+
+
+        // ─── LOAD ROUTE ───────────────────────────────────────────────────────────────
+
+        // Checkpoint format (route editor): the checkpoint waypoint IS the last
+        // point of its detection zone, so waypointIndex === detectionZoneEnd and
+        // the zone covers segments detectionZoneStart .. detectionZoneEnd-1.
+        // Older files may have unsorted, incomplete or mismatched checkpoints:
+        // normalise them so the rest of the viewer can rely on this shape.
+        function normalizeCheckpoints(raw) {
+            return (raw || [])
+                .map(cp => {
+                    const end = cp.waypointIndex ?? cp.detectionZoneEnd ?? null;
+                    const start = cp.detectionZoneStart ?? null;
+                    return { waypointIndex: end, detectionZoneStart: start, detectionZoneEnd: end };
+                })
+                .filter(cp => cp.detectionZoneStart !== null && cp.detectionZoneEnd !== null &&
+                              cp.detectionZoneStart < cp.detectionZoneEnd)
+                .sort((a, b) => a.detectionZoneEnd - b.detectionZoneEnd);
+        }
+
+        // ─── ROUTE OPTIONS ────────────────────────────────────────────────────────────
+        // Races where the team picks its own route: load the candidate routes
+        // beforehand and select the one the strategy calculates for. Every loaded
+        // route is kept as an option in the browser, so the list (and the selected
+        // route) survive a page reload and work offline. Loading a file with the
+        // same name as an option replaces that option's route.
+        const ROUTE_OPTIONS_KEY = 'strategy.routeOptions';
+        let routeOptions = (() => {
+            try {
+                const o = JSON.parse(localStorage.getItem(ROUTE_OPTIONS_KEY) || 'null');
+                if (o && Array.isArray(o.list)) return o;
+            } catch { /* ignore */ }
+            return { list: [], selectedId: null };
+        })();
+
+        function saveRouteOptions() {
+            try { localStorage.setItem(ROUTE_OPTIONS_KEY, JSON.stringify(routeOptions)); }
+            catch { alert('The route options are too large to keep in the browser: they work until the page is closed.'); }
+        }
+
+        const escHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+        // One line about a route: type, laps or duration, distance, speed zones
+        function describeRouteOption(route) {
+            try {
+                const c = Strategy.buildRaceContext(route, Strategy.defaultBoatModel());
+                const km = m => (m / 1000).toFixed(2) + ' km';
+                const zones = c.lapZones.length ? ` · ${c.lapZones.length} zone${c.lapZones.length > 1 ? 's' : ''}/lap` : '';
+                return (c.raceType === 'timetrial'
+                    ? `Time trial · ${c.totalLaps} × ${km(c.lapDistanceM)} = ${km(c.totalDistanceM)}`
+                    : `Endurance · ${Strategy.formatDuration(c.durationS)} · lap ${km(c.lapDistanceM)}`) + zones;
+            } catch (err) { return 'cannot read this route: ' + err.message; }
+        }
+
+        function renderRouteOptions() {
+            const el = document.getElementById('route-options');
+            const list = routeOptions.list;
+            if (!list.length) { el.innerHTML = ''; return; }
+            el.innerHTML = '<h3>Route options</h3>' + list.map(o => {
+                const sel = o.id === routeOptions.selectedId;
+                return `<label class="ro-item${sel ? ' ro-selected' : ''}">
+                    <input type="radio" name="route-option" ${sel ? 'checked' : ''} onchange="selectRouteOption('${o.id}')">
+                    <span class="ro-text"><b>${escHtml(o.name)}</b><br><span class="ro-sub">${escHtml(describeRouteOption(o.route))}</span></span>
+                    <button type="button" class="cp-btn" title="Rename" onclick="event.preventDefault(); renameRouteOption('${o.id}')">✎</button>
+                    <button type="button" class="cp-btn" title="Remove this option" onclick="event.preventDefault(); removeRouteOption('${o.id}')">✕</button>
+                </label>`;
+            }).join('') + `<div class="ro-note">The strategy and the race panel calculate for the selected route.</div>`;
+            if (Strategy.onRouteOptionsChanged) Strategy.onRouteOptionsChanged();
+        }
+
+        // The speed zone settings list the zones of all options
+        Strategy.getRouteOptions = () => routeOptions;
+
+        // Make an option the route everything calculates for
+        function selectRouteOption(id) {
+            const opt = routeOptions.list.find(o => o.id === id);
+            if (!opt) return;
+            if (routeData && id !== routeOptions.selectedId && Strategy.usesRaceClock() && Strategy.getRaceStartMs() !== null &&
+                !confirm(`The race clock is running. Calculate for "${opt.name}" from now on?\n\n` +
+                         'The race clock and the manual entries are kept. Positions are distances along the route, ' +
+                         'so check the boat position afterwards.')) {
+                renderRouteOptions();          // put the radio button back
+                return;
+            }
+            routeOptions.selectedId = id;
+            saveRouteOptions();
+            showRoute(JSON.parse(JSON.stringify(opt.route)), opt.name);
+            renderRouteOptions();
+        }
+
+        function renameRouteOption(id) {
+            const opt = routeOptions.list.find(o => o.id === id);
+            if (!opt) return;
+            const name = prompt('Name of this route option:', opt.name);
+            if (name === null || !name.trim()) return;
+            opt.name = name.trim();
+            saveRouteOptions();
+            if (id === routeOptions.selectedId) document.getElementById('route-name').textContent = opt.name;
+            renderRouteOptions();
+        }
+
+        function removeRouteOption(id) {
+            const opt = routeOptions.list.find(o => o.id === id);
+            if (!opt || !confirm(`Remove the route option "${opt.name}"? Load the file again to bring it back.`)) return;
+            routeOptions.list = routeOptions.list.filter(o => o !== opt);
+            if (id !== routeOptions.selectedId) { saveRouteOptions(); renderRouteOptions(); return; }
+            // The selected route went: start again with the first remaining option (or none)
+            routeOptions.selectedId = routeOptions.list.length ? routeOptions.list[0].id : null;
+            saveRouteOptions();
+            location.reload();
+        }
+
+        // Read the chosen file(s): each becomes an option, the first one is selected
+        function loadRoute() {
+            const fileInput = document.getElementById('routeFile');
+            const files = [...fileInput.files];
+            fileInput.value = '';
+            if (!files.length) return;
+            Promise.all(files.map(f => f.text().then(text => {
+                const route = JSON.parse(text);
+                if (!Array.isArray(route.waypoints) || route.waypoints.length < 2) throw new Error('no waypoints');
+                return { name: f.name.replace(/\.json$/i, ''), route };
+            }).catch(err => { alert(`${f.name} is not a route file (${err.message}).`); return null; })))
+            .then(items => {
+                const ids = items.filter(Boolean).map((it, i) => {
+                    const same = routeOptions.list.find(o => o.name === it.name);
+                    if (same) { same.route = it.route; return same.id; }
+                    const id = 'r' + Date.now().toString(36) + i;
+                    routeOptions.list.push({ id, name: it.name, route: it.route });
+                    return id;
+                });
+                if (!ids.length) return;
+                saveRouteOptions();
+                const opt = routeOptions.list.find(o => o.id === ids[0]);
+                if (opt.id === routeOptions.selectedId) showRoute(JSON.parse(JSON.stringify(opt.route)), opt.name);  // new version of the selected route
+                else selectRouteOption(opt.id);
+                renderRouteOptions();
+            });
+        }
+
+        // Back to the selected route after a page reload (after the strategy panels are built)
+        document.addEventListener('DOMContentLoaded', () => {
+            const opt = routeOptions.list.find(o => o.id === routeOptions.selectedId);
+            if (opt) showRoute(JSON.parse(JSON.stringify(opt.route)), opt.name);
+            renderRouteOptions();
+        });
+
+        // Draw a route and hand it to the strategy
+        function showRoute(data, name) {
+            routeData = data;
+            routeData.checkpoints = normalizeCheckpoints(routeData.checkpoints);
+            // The start/finish zone ends at the start/finish (older files could end it earlier)
+            const lastWp = routeData.waypoints.length - 1, sfRaw = routeData.sfDetectionZone;
+            routeData.sfDetectionZone = sfRaw && sfRaw.start !== null && sfRaw.start !== undefined && sfRaw.start < lastWp
+                ? { start: sfRaw.start, end: lastWp } : { start: null, end: null };
+            const timing = (routeData.timingMarkers || []).filter(t => routeData.waypoints[t.waypointIndex]);
+
+            // Reset all state
+            lastFix = null; lastFedM = 0;
+            clearedUpTo = -1;
+            currentLap = 1;
+            sfDetectionZoneCleared = false;
+
+            // Remove old map layers
+            routeLayers.forEach(l => map.removeLayer(l));
+            remainingLayers.forEach(l => map.removeLayer(l));
+            routeLayers = []; remainingLayers = [];
+            if (boatMarker) { map.removeLayer(boatMarker); boatMarker = null; }
+            if (nextWpLine) { map.removeLayer(nextWpLine); nextWpLine = null; }
+            document.getElementById('distance-remaining').textContent = '';
+
+            const wps = routeData.waypoints;
+            const cps = routeData.checkpoints || [];
+            const sf = routeData.sfDetectionZone || { start: null, end: null };
+
+            // Pre-calculate single lap distance from stored segment distances
+            lapDistance = 0;
+            for (let i = 0; i < wps.length - 1; i++) {
+                lapDistance += wps[i].segmentDistanceM || 0;
+            }
+            if (routeData.isLoop && wps.length > 1) {
+                lapDistance += L.latLng(wps[wps.length-1].lat, wps[wps.length-1].lng)
+                    .distanceTo(L.latLng(wps[0].lat, wps[0].lng));
+            }
+
+            // Build set of segment indices inside detection zones for overlay drawing
+            const cpDetectionSegs = new Set();
+            cps.forEach(cp => {
+                for (let i = cp.detectionZoneStart; i < cp.detectionZoneEnd; i++) cpDetectionSegs.add(i);
+            });
+            const sfDetectionSegs = new Set();
+            if (sf.start !== null && sf.end !== null) {
+                for (let i = sf.start; i < sf.end; i++) sfDetectionSegs.add(i);
+            }
+
+            // Draw route segments with color and overlays
+            for (let i = 0; i < wps.length - 1; i++) {
+                const seg = wps[i].segmentToNext || 'normal';
+                const color = seg === '6kmh' ? 'orange' : 'blue';
+                routeLayers.push(L.polyline(
+                    [[wps[i].lat, wps[i].lng], [wps[i+1].lat, wps[i+1].lng]],
+                    { color, weight: 4, opacity: 0.4 }
+                ).addTo(map));
+
+                // Gold overlay for regular checkpoint detection zones
+                if (cpDetectionSegs.has(i)) {
+                    routeLayers.push(L.polyline(
+                        [[wps[i].lat, wps[i].lng], [wps[i+1].lat, wps[i+1].lng]],
+                        { color: 'gold', weight: 8, opacity: 0.4 }
+                    ).addTo(map));
+                }
+
+                // Purple overlay for SF detection zone
+                if (sfDetectionSegs.has(i)) {
+                    routeLayers.push(L.polyline(
+                        [[wps[i].lat, wps[i].lng], [wps[i+1].lat, wps[i+1].lng]],
+                        { color: 'purple', weight: 8, opacity: 0.4 }
+                    ).addTo(map));
+                }
+            }
+
+            // Loop closing segment
+            if (routeData.isLoop) {
+                routeLayers.push(L.polyline(
+                    [[wps[wps.length-1].lat, wps[wps.length-1].lng], [wps[0].lat, wps[0].lng]],
+                    { color: 'blue', weight: 4, opacity: 0.4, dashArray: '8,6' }
+                ).addTo(map));
+            }
+
+            // Draw circle markers at each waypoint
+            wps.forEach((wp, i) => {
+                const cpNum = cps.findIndex(cp => cp.waypointIndex === i);
+                const isCp = cpNum !== -1;
+                const zoneStartNum = cps.findIndex(cp => cp.detectionZoneStart === i);
+                const isSF = i === 0;
+                const isFinish = i === wps.length - 1;
+                // Color priority: SF = purple, finish = green, checkpoint = red, normal = blue
+                const color = isSF ? '#8e44ad' : (isFinish ? '#27ae60' : (isCp ? '#e74c3c' : '#2980b9'));
+                const radius = isCp || isSF || isFinish ? 7 : 4;
+                const circle = L.circleMarker([wp.lat, wp.lng], {
+                    radius, color: 'white', weight: 2,
+                    fillColor: color, fillOpacity: 1
+                }).addTo(map);
+                circle.bindTooltip(
+                    `#${i+1}${isSF ? ' S/F' : ''}${isCp ? ` CP ${cpNum + 1}` : ''}` +
+                    `${zoneStartNum !== -1 ? ` ▶ zone start CP ${zoneStartNum + 1}` : ''}${isFinish ? ' Finish' : ''}`,
+                    { permanent: false, direction: 'top' }
+                );
+                routeLayers.push(circle);
+            });
+
+            // Timing markers, with their name
+            timing.forEach(t => {
+                const w = wps[t.waypointIndex];
+                routeLayers.push(L.circleMarker([w.lat, w.lng], { radius: 7, color: 'white', weight: 2, fillColor: '#16a085', fillOpacity: 1 })
+                    .bindTooltip(`⏱ ${escHtml(t.name)}`, { permanent: true, direction: 'right' }).addTo(map));
+            });
+
+            map.fitBounds(wps.map(w => [w.lat, w.lng]));
+
+            // Race info
+            const raceType = routeData.raceType;
+            const totalLaps = raceType === 'timetrial' ? (routeData.laps || 1) : 1;
+            let infoHtml = `<strong>Type:</strong> ${raceType === 'timetrial' ? 'Time trial' : 'Endurance'}<br>`;
+            if (raceType === 'timetrial') infoHtml += `<strong>Laps:</strong> ${totalLaps}<br>`;
+            else infoHtml += `<strong>Duration:</strong> ${routeData.durationHours}h ${routeData.durationMinutes}min<br>`;
+            infoHtml += `<strong>Loop:</strong> ${routeData.isLoop ? 'Yes' : 'No'}<br>`;
+            infoHtml += `<strong>Lap distance:</strong> ${kmText(lapDistance)}<br>`;
+            if (raceType === 'timetrial') infoHtml += `<strong>Total distance:</strong> ${kmText(lapDistance * totalLaps)}<br>`;
+            infoHtml += `<strong>Checkpoints:</strong> ${cps.length}<br>`;
+            if (timing.length) infoHtml += `<strong>Timing markers:</strong> ${timing.length}<br>`;
+            document.getElementById('race-info').innerHTML = infoHtml;
+            showRemaining(lapDistance * totalLaps);      // the boat is still at the start
+
+            // Legend
+            const usedTypes = [...new Set(wps.map(wp => wp.segmentToNext).filter(Boolean))];
+            let legendHtml = '<strong>Legend:</strong><br>';
+            legendHtml += `<div class="legend-item"><div class="legend-swatch" style="background:blue;opacity:0.4"></div> Normal</div>`;
+            if (usedTypes.includes('6kmh')) legendHtml += `<div class="legend-item"><div class="legend-swatch" style="background:orange;opacity:0.4"></div> Max 6 km/h</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-swatch" style="background:gold;opacity:0.5"></div> Checkpoint zone</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-swatch" style="background:purple;opacity:0.5"></div> S/F detection zone</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-swatch" style="background:red"></div> Remaining route</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-swatch" style="background:#e67e22;border-top:2px dashed #e67e22;height:0"></div> To next waypoint</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-circle" style="background:#8e44ad"></div> Start/Finish</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-circle" style="background:#2980b9"></div> Waypoint</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-circle" style="background:#e74c3c"></div> Checkpoint</div>`;
+            if (timing.length) legendHtml += `<div class="legend-item"><div class="legend-circle" style="background:#16a085"></div> Timing marker</div>`;
+            legendHtml += `<div class="legend-item"><div class="legend-circle" style="background:#27ae60"></div> Finish</div>`;
+            document.getElementById('legend').innerHTML = legendHtml;
+
+            renderCheckpointUI();
+            Strategy.onRouteLoaded(routeData);
+            document.getElementById('route-name').textContent = name;
+        }
+    </script>
+</body>
+</html>
