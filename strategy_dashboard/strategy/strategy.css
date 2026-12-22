@@ -1,0 +1,102 @@
+/* ─── Shared: tables and small text ─────────────────────────────────────── */
+.st-small { font-size: 0.8em; color: #555; margin: 4px 0; }
+.st-table { border-collapse: collapse; width: 100%; font-size: 0.85em; margin-top: 4px; }
+.st-table th { text-align: left; border-bottom: 1px solid #ccc; padding: 3px 4px; font-weight: 600; }
+.st-table td { border-bottom: 1px solid #eee; padding: 3px 4px; vertical-align: top; }
+.st-off td { color: #999; }
+.st-info { font-size: 0.85em; color: #777; }
+.st-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+.st-bad { color: #c0392b; font-weight: 600; }
+.st-telemetry { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 4px; }
+.st-telemetry input { width: 100%; box-sizing: border-box; }
+
+/* ─── Simulator (below the map) ─────────────────────────────────────────── */
+#strategy-sim {
+    padding: 10px 12px 30px;
+    border-top: 1px solid #ccc;
+    max-width: 1200px;
+    font-size: 14px;
+}
+#strategy-sim h2 { margin: 4px 0; font-size: 18px; }
+#strategy-sim h3 { margin: 14px 0 4px; font-size: 15px; }
+.sim-columns { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+.sim-columns fieldset { flex: 1 1 300px; border: 1px solid #ddd; border-radius: 4px; padding: 6px 10px; }
+.sim-columns legend { font-weight: 600; padding: 0 4px; }
+.sim-columns legend em, .st-field em { font-weight: normal; font-style: normal; color: #888; font-size: 0.85em; }
+.st-field { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 3px 0; font-size: 0.9em; }
+.st-field input, .st-field select { width: 90px; }
+.st-field input.st-formula { width: auto; flex: 1; min-width: 0; font-family: monospace; }
+#zone-settings .st-field span { flex: 1; }
+.st-curve { border: 1px solid #dfe9f5; border-radius: 4px; padding: 4px 8px; margin: 2px 0 6px; background: #fafcff; }
+.st-check { display: block; font-size: 0.9em; margin: 2px 0; }
+.sim-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0 4px; }
+.sim-table td, .sim-table th { white-space: nowrap; }
+#sim-charts canvas { display: block; width: 100%; height: 230px; margin-top: 10px; }
+
+/* ─── Manual calculation ────────────────────────────────────────────────── */
+.manual-calc { border: 1px solid #9cc4f5; background: #f5f9ff; border-radius: 4px; padding: 6px 10px 10px; margin-top: 8px; }
+.manual-calc legend { font-weight: 600; padding: 0 4px; }
+.manual-calc legend em { font-weight: normal; font-style: normal; color: #888; font-size: 0.85em; }
+.manual-inputs { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; }
+.manual-inputs .st-field { min-width: 220px; }
+#manual-table { max-width: 700px; font-size: 0.9em; }
+
+
+
+/* ─── Race input (manual data) ──────────────────────────────────────────── */
+.ri-toggle { margin-left: 8px; padding: 6px 12px; border: 1px solid #2d6cdf; border-radius: 6px; background: #fff; color: #2d6cdf; cursor: pointer; font-size: 14px; }
+.ri-toggle.active { background: #2d6cdf; color: #fff; }
+#race-input {
+    width: 420px; padding: 10px 14px; box-sizing: border-box;
+    border-left: 3px solid #2d6cdf; background: #f7faff;
+    max-height: 600px; overflow-y: auto; font-size: 14px;
+}
+.ri-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ri-head h3 { margin: 0; }
+.ri-clock { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0; padding: 6px 8px; background: #fff; border: 1px solid #d6e2f5; border-radius: 6px; }
+.ri-clock span { flex: 1; }
+.ri-clock b { font-size: 1.15em; font-variant-numeric: tabular-nums; }
+.ri-section { font-weight: 600; margin: 10px 0 4px; }
+.ri-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
+.ri-field { display: flex; flex-direction: column; background: #fff; border: 1px solid #d6e2f5; border-radius: 6px; padding: 5px 7px; }
+.ri-field span { font-size: 0.85em; color: #444; }
+.ri-field em { font-style: normal; color: #888; }
+.ri-field input { font-size: 1.35em; padding: 3px 5px; width: 100%; box-sizing: border-box; font-variant-numeric: tabular-nums; }
+.ri-field input::placeholder { color: #bbb; }
+.ri-field small { font-size: 0.75em; color: #777; margin-top: 2px; min-height: 1em; }
+.ri-submit { width: 100%; margin-top: 10px; padding: 10px; font-size: 1.1em; font-weight: 600; color: #fff; background: #2d6cdf; border: none; border-radius: 6px; cursor: pointer; }
+.ri-submit:hover { background: #1f4fb3; }
+.ri-advice { margin: 12px 0 8px; padding: 8px 10px; background: #fff; border: 2px solid #27ae60; border-radius: 8px; }
+.ri-advice-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 600; color: #1e8449; }
+.ri-advice-head select { max-width: 230px; }
+.ri-big { display: flex; gap: 18px; font-size: 2em; font-weight: 700; margin: 4px 0; font-variant-numeric: tabular-nums; }
+.ri-big em { font-size: 0.45em; font-style: normal; font-weight: 400; color: #666; }
+.ri-info { font-weight: 600; margin-bottom: 2px; }
+.ri-warn { color: #c0392b; font-weight: 600; }
+.ri-new { color: #d35400; }
+.ri-details { margin-top: 8px; }
+.ri-details summary { cursor: pointer; font-weight: 600; }
+.ri-log td, .ri-log th { white-space: nowrap; font-size: 0.85em; }
+.ri-del { border: none; background: none; color: #c0392b; cursor: pointer; }
+.ri-actions { display: flex; gap: 8px; margin-top: 6px; }
+
+.ri-plan { margin: 4px 0; }
+.ri-goal { font-weight: 700; margin-bottom: 4px; }
+.ri-phase { display: grid; grid-template-columns: 110px 1fr; gap: 6px; font-size: 0.9em; padding: 2px 0; border-bottom: 1px solid #eef2f8; }
+.ri-phase b { font-variant-numeric: tabular-nums; }
+.ri-mapmode { font-size: 0.9em; margin: 6px 0; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.ri-chart { display: block; width: 100%; height: 190px; margin-top: 6px; background: #fff; border: 1px solid #e3e9f3; border-radius: 4px; }
+.ri-eta { border-collapse: collapse; margin-top: 4px; font-size: 12px; }
+.ri-eta td { padding: 1px 6px 1px 0; white-space: nowrap; }
+.ri-details summary .cp-btn { margin-left: 8px; }
+.manual-pick { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 8px; }
+.ri-posline { padding: 4px 0; }
+.ri-field input.ri-used { color: #aaa; }
+.ri-sun { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; font-size: 0.9em; }
+.ri-seg { display: inline-flex; border: 1px solid #2d6cdf; border-radius: 6px; overflow: hidden; }
+.ri-seg button { border: 0; background: #fff; color: #2d6cdf; padding: 5px 12px; cursor: pointer; font-size: 1em; }
+.ri-seg button.active { background: #2d6cdf; color: #fff; }
+.ri-laps { max-height: 300px; overflow-y: auto; position: relative; }
+.ri-laps td { font-variant-numeric: tabular-nums; }
+.ri-lap-done { color: #999; }
+.ri-lap-now td { background: #e8f0fd; }
